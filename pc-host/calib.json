@@ -1,0 +1,13 @@
+{
+  "screen_ipd_mm": 71.5,
+  "zoom": 0.87,
+  "k1": 0.55,
+  "k2": -0.04,
+  "cam_ipd_mm": 64.0,
+  "render_fov_deg": 110.0,
+  "view_fov_deg": 96.0,
+  "ca_offset": 0.012,
+  "atw_enabled": true,
+  "warp_enabled": true,
+  "predict_enabled": false
+}

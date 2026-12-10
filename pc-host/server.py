@@ -1,0 +1,1161 @@
+"""PC VR streaming host: ADB reverse, 500Hz pose listener, pipelined RTX 4060 render + NVENC, live keyboard calibration."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import queue
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from desktop_capture import DesktopCapturer
+from gaze_input import GazeMouseController
+from media_player import MEDIA_LAYOUTS, MediaPlayer
+from nvenc_encoder import NvencZeroLatencyEncoder
+from opentrack_bridge import OpenTrackSender
+from protocol import (
+    CALIB_ACTION_RECENTER,
+    CALIB_ACTION_TOGGLE_ATW,
+    CALIB_ACTION_TOGGLE_WARP,
+    CALIB_FLAG_SYNC_STATES,
+    CALIB_STATE_ATW_ON,
+    CALIB_STATE_GRID_ON,
+    CALIB_STATE_PREDICT_ON,
+    CALIB_STATE_WARP_ON,
+    DISCOVERY_PORT,
+    FLAG_CODEC_HEVC,
+    FLAG_KEYFRAME,
+    INPUT_ACTION_BUTTON_STATE,
+    INPUT_ACTION_CLICK,
+    INPUT_ACTION_DOUBLE_CLICK,
+    INPUT_ACTION_MEDIA_SEEK,
+    INPUT_ACTION_MENU,
+    INPUT_ACTION_RECENTER,
+    INPUT_ACTION_RIGHT_CLICK,
+    INPUT_ACTION_SCROLL,
+    INPUT_MAGIC,
+    INPUT_STRUCT,
+    POSE_MAGIC,
+    POSE_PORT,
+    POSE_STRUCT,
+    VIDEO_PORT,
+    CalibrationPacket,
+    InputPacket,
+    PosePacket,
+    VideoFrameHeader,
+    quat_normalize,
+)
+from steamvr_bridge import (
+    SV_BTN_A,
+    SV_BTN_GRIP,
+    SV_BTN_RECENTER,
+    SV_BTN_SYSTEM,
+    SV_BTN_TRIGGER,
+    SteamVRBridge,
+)
+from stereo_renderer import StereoTestRenderer
+from wifi_discovery import WifiDiscoveryBeacon
+
+CALIB_PATH = Path(__file__).resolve().with_name("calib.json")
+
+
+@dataclass(slots=True)
+class PoseState:
+    seq_id: int = 0
+    client_ts_ns: int = 0
+    qw: float = 1.0
+    qx: float = 0.0
+    qy: float = 0.0
+    qz: float = 0.0
+    packets_received: int = 0
+
+
+@dataclass(slots=True)
+class CalibState:
+    seq: int = 1
+    screen_ipd_mm: float = 71.5
+    zoom: float = 0.87
+    k1: float = 0.55
+    k2: float = -0.04
+    cam_ipd_mm: float = 64.0
+    render_fov_deg: float = 110.0
+    view_fov_deg: float = 96.0
+    ca_offset: float = 0.012
+    atw_enabled: bool = True
+    warp_enabled: bool = True
+    predict_enabled: bool = False
+    show_grid: bool = False
+
+    def build_action_flags(self, extra_actions: int = 0) -> int:
+        flags = extra_actions | CALIB_FLAG_SYNC_STATES
+        if self.atw_enabled:
+            flags |= CALIB_STATE_ATW_ON
+        if self.warp_enabled:
+            flags |= CALIB_STATE_WARP_ON
+        if self.predict_enabled:
+            flags |= CALIB_STATE_PREDICT_ON
+        if self.show_grid:
+            flags |= CALIB_STATE_GRID_ON
+        return flags
+
+
+DESKTOP_LAYOUTS = ("flat", "sbs", "ou", "sbs_immersive")
+
+
+@dataclass(slots=True)
+class ContentState:
+    mode: str = "desktop"
+    desktop_layout: str = "flat"
+    media_layout: str = "auto"
+    screen_arc_deg: float = 95.0
+    screen_distance_m: float = 2.2
+    media_path: str | None = None
+    window_title: str | None = None
+    capture_max_width: int = 1920
+    synthetic_desktop: bool = False
+    toggle_pause_req: bool = False
+    seek_delta_sec: float = 0.0
+    cycle_media_layout_req: bool = False
+    gaze_enabled: bool = True
+    gaze_follow: bool = True
+    sv_buttons: int = 0
+    sv_button_until: float = 0.0
+    sv_recenter_seq: int = 0
+
+
+def apply_projection_layout(renderer: StereoTestRenderer, mode: str, layout: str) -> None:
+    """Configure `StereoTestRenderer` projection geometry & stereo mapping for active Phase 3/5 mode."""
+    if mode == "scene":
+        renderer.content_mode = "scene"
+        return
+    if mode == "steamvr":
+        renderer.content_mode = "sphere"
+        renderer.sphere_mode = 3
+        return
+    if layout in ("vr180", "vr360", "vr360_tb", "sbs_immersive"):
+        renderer.content_mode = "sphere"
+        renderer.sphere_mode = {
+            "vr180": 0,
+            "vr360": 1,
+            "vr360_tb": 2,
+            "sbs_immersive": 3,
+        }[layout]
+        return
+    renderer.content_mode = "cinema"
+    renderer.cinema_stereo = {"flat": 0, "sbs": 1, "ou": 2}.get(layout, 0)
+
+
+def load_calib(path: Path = CALIB_PATH) -> CalibState:
+    if not path.is_file():
+        return CalibState()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return CalibState(
+            screen_ipd_mm=float(raw.get("screen_ipd_mm", 71.5)),
+            zoom=float(raw.get("zoom", 0.87)),
+            k1=float(raw.get("k1", 0.55)),
+            k2=float(raw.get("k2", -0.04)),
+            cam_ipd_mm=float(raw.get("cam_ipd_mm", 64.0)),
+            render_fov_deg=float(raw.get("render_fov_deg", 110.0)),
+            view_fov_deg=float(raw.get("view_fov_deg", 96.0)),
+            ca_offset=float(raw.get("ca_offset", 0.012)),
+            atw_enabled=bool(raw.get("atw_enabled", True)),
+            warp_enabled=bool(raw.get("warp_enabled", True)),
+            predict_enabled=bool(raw.get("predict_enabled", False)),
+        )
+    except Exception as exc:
+        print(f"[calib] warning: could not load {path}: {exc}")
+        return CalibState()
+
+
+def save_calib(calib: CalibState, path: Path = CALIB_PATH) -> None:
+    data = asdict(calib)
+    data.pop("seq", None)
+    data.pop("show_grid", None)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+@dataclass(slots=True)
+class RenderSlot:
+    y_buf: bytearray
+    uv_buf: bytearray
+    frame_id: int = 0
+    seq_id: int = 0
+    echo_ts: int = 0
+    qw: float = 1.0
+    qx: float = 0.0
+    qy: float = 0.0
+    qz: float = 0.0
+    render_ms: float = 0.0
+
+
+def find_adb() -> str | None:
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        candidate = Path(local_app) / "Android" / "Sdk" / "platform-tools" / "adb.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _bind_tcp_listener(bind_host: str, port: int) -> socket.socket:
+    """Bind a TCP listener exclusively on Windows so a second server cannot steal connections silently."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)  # type: ignore[attr-defined]
+    else:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind((bind_host, port))
+    except OSError as exc:
+        srv.close()
+        raise SystemExit(
+            f"[net] ERROR: Port {port} is already in use by another process ({exc}). "
+            "Close the previous server.py window and retry."
+        ) from exc
+    srv.listen(2)
+    return srv
+
+
+def setup_adb_reverse(pose_port: int = POSE_PORT, video_port: int = VIDEO_PORT) -> bool:
+    adb = find_adb()
+    if not adb:
+        print("[adb] adb.exe not found; skipping automatic adb reverse.")
+        return False
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.run(
+            [adb, "start-server"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=no_win,
+        )
+        devs = subprocess.run(
+            [adb, "devices"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=no_win,
+        )
+        online = [ln.strip() for ln in devs.stdout.splitlines() if "\tdevice" in ln]
+        if not online:
+            print(
+                "[adb] ERROR: No authorized USB Android device found! "
+                "Replug USB / unlock phone / check USB Debugging — phone will show black WAIT screen until USB connects."
+            )
+            return False
+
+        all_ok = True
+        for port in (pose_port, video_port):
+            res = subprocess.run(
+                [adb, "reverse", f"tcp:{port}", f"tcp:{port}"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=no_win,
+            )
+            if res.returncode == 0:
+                print(f"[adb] reverse tcp:{port} -> tcp:{port} active")
+            else:
+                all_ok = False
+                print(f"[adb] ERROR: reverse tcp:{port} failed: {res.stderr.strip()}")
+        return all_ok
+    except subprocess.TimeoutExpired:
+        print(
+            "[adb] ERROR: USB ADB transport hung/timed out! "
+            "Run 'adb kill-server' or replug the phone USB cable — phone will show black screen until USB recovers."
+        )
+        return False
+    except Exception as exc:
+        print(f"[adb] reverse setup skipped: {exc}")
+        return False
+
+
+def handle_input_packet(
+    pkt: InputPacket,
+    content_lock: threading.Lock,
+    content: ContentState,
+    gaze: GazeMouseController,
+) -> None:
+    """Dispatch lossless JioDive clicker / gamepad event onto active VR mode."""
+    with content_lock:
+        mode = content.mode
+        if pkt.action == INPUT_ACTION_RECENTER:
+            content.sv_recenter_seq += 1
+            content.sv_buttons |= SV_BTN_RECENTER
+            content.sv_button_until = time.perf_counter() + 0.08
+            return
+        if pkt.action == INPUT_ACTION_BUTTON_STATE:
+            content.sv_buttons = pkt.flags & 0x0F
+            content.sv_button_until = 0.0
+            return
+        if pkt.action == INPUT_ACTION_MEDIA_SEEK:
+            if mode == "media":
+                content.seek_delta_sec += pkt.arg0
+            return
+        if mode == "media" and pkt.action in (INPUT_ACTION_CLICK, INPUT_ACTION_DOUBLE_CLICK):
+            content.toggle_pause_req = True
+            return
+        if mode == "steamvr":
+            if pkt.action in (INPUT_ACTION_CLICK, INPUT_ACTION_DOUBLE_CLICK):
+                content.sv_buttons = SV_BTN_TRIGGER | SV_BTN_A
+                content.sv_button_until = time.perf_counter() + 0.09
+            elif pkt.action == INPUT_ACTION_RIGHT_CLICK:
+                content.sv_buttons = SV_BTN_GRIP
+                content.sv_button_until = time.perf_counter() + 0.09
+            elif pkt.action == INPUT_ACTION_MENU:
+                content.sv_buttons = SV_BTN_SYSTEM
+                content.sv_button_until = time.perf_counter() + 0.12
+            return
+
+    # Desktop Cinema / general Windows actions (run outside content_lock)
+    if pkt.action == INPUT_ACTION_CLICK:
+        gaze.perform_click("left")
+    elif pkt.action == INPUT_ACTION_RIGHT_CLICK:
+        gaze.perform_click("right")
+    elif pkt.action == INPUT_ACTION_DOUBLE_CLICK:
+        gaze.perform_click("double")
+    elif pkt.action == INPUT_ACTION_SCROLL:
+        gaze.perform_scroll(pkt.arg0 * 2.0)
+    elif pkt.action == INPUT_ACTION_MENU:
+        gaze.tap_escape()
+
+
+def _pose_accept_loop(
+    srv: socket.socket,
+    pose_lock: threading.Lock,
+    pose: PoseState,
+    pose_sock_holder: dict[str, socket.socket | None],
+    calib_lock: threading.Lock,
+    calib: CalibState,
+    content_lock: threading.Lock,
+    content: ContentState,
+    gaze: GazeMouseController,
+    steamvr: SteamVRBridge,
+    opentrack: OpenTrackSender,
+    stop_ev: threading.Event,
+) -> None:
+    srv.settimeout(0.5)
+    while not stop_ev.is_set():
+        try:
+            conn, addr = srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            break
+        print(f"[pose] client connected from {addr}")
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.settimeout(1.0)
+        with calib_lock:
+            old = pose_sock_holder["sock"]
+            pose_sock_holder["sock"] = conn
+            init_pkt = CalibrationPacket(
+                seq=calib.seq,
+                screen_ipd_mm=calib.screen_ipd_mm,
+                zoom=calib.zoom,
+                k1=calib.k1,
+                k2=calib.k2,
+                cam_ipd_mm=calib.cam_ipd_mm,
+                render_fov_deg=calib.render_fov_deg,
+                view_fov_deg=calib.view_fov_deg,
+                ca_offset=calib.ca_offset,
+                action_flags=calib.build_action_flags(0),
+            ).pack()
+        if old is not None:
+            try:
+                old.close()
+            except OSError:
+                pass
+        try:
+            conn.sendall(init_pkt)
+        except OSError:
+            pass
+
+        buf = bytearray()
+        pkt_size = POSE_STRUCT.size
+        assert pkt_size == INPUT_STRUCT.size
+        try:
+            while not stop_ev.is_set():
+                try:
+                    chunk = conn.recv(4096)
+                except TimeoutError:
+                    continue
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                full_count = len(buf) // pkt_size
+                if full_count == 0:
+                    continue
+
+                latest_pose: PosePacket | None = None
+                pose_pkts = 0
+                for idx in range(full_count):
+                    off = idx * pkt_size
+                    magic = struct.unpack_from("<I", buf, off)[0]
+                    raw_pkt = bytes(buf[off : off + pkt_size])
+                    if magic == INPUT_MAGIC:
+                        handle_input_packet(InputPacket.unpack(raw_pkt), content_lock, content, gaze)
+                    elif magic == POSE_MAGIC:
+                        latest_pose = PosePacket.unpack(raw_pkt)
+                        pose_pkts += 1
+                del buf[: full_count * pkt_size]
+
+                if latest_pose is not None:
+                    qw, qx, qy, qz = quat_normalize(
+                        latest_pose.qw, latest_pose.qx, latest_pose.qy, latest_pose.qz
+                    )
+                    with pose_lock:
+                        pose.seq_id = latest_pose.seq_id
+                        pose.client_ts_ns = latest_pose.client_ts_ns
+                        pose.qw, pose.qx, pose.qy, pose.qz = qw, qx, qy, qz
+                        pose.packets_received += pose_pkts
+                    opentrack.send_quat(qw, qx, qy, qz)
+                    with content_lock:
+                        now = time.perf_counter()
+                        if content.sv_button_until > 0.0 and now >= content.sv_button_until:
+                            content.sv_buttons = 0
+                            content.sv_button_until = 0.0
+                        sv_btn = content.sv_buttons
+                        sv_rec = content.sv_recenter_seq
+                    with calib_lock:
+                        ipd_m = calib.cam_ipd_mm * 0.001
+                    steamvr.write_pose(qw, qx, qy, qz, buttons=sv_btn, recenter_seq=sv_rec, ipd_m=ipd_m)
+        except Exception as exc:
+            print(f"[pose] client disconnected ({exc})")
+        finally:
+            with calib_lock:
+                if pose_sock_holder["sock"] is conn:
+                    pose_sock_holder["sock"] = None
+            conn.close()
+
+
+def _video_accept_loop(
+    srv: socket.socket,
+    client_lock: threading.Lock,
+    client_holder: dict[str, socket.socket | None],
+    force_idr_ev: threading.Event,
+    stop_ev: threading.Event,
+    is_wifi: bool = False,
+) -> None:
+    srv.settimeout(0.5)
+    while not stop_ev.is_set():
+        try:
+            conn, addr = srv.accept()
+        except TimeoutError:
+            continue
+        except OSError:
+            break
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        # Keep Wi-Fi SO_SNDBUF small (128 KB) so bufferbloat cannot hide 1-3s stalls before ABR triggers.
+        snd_buf = 128 * 1024 if is_wifi else 2 * 1024 * 1024
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, snd_buf)
+        if is_wifi:
+            conn.settimeout(0.6)
+        print(f"[video] client connected from {addr} (forcing IDR keyframe)")
+        with client_lock:
+            old = client_holder["sock"]
+            client_holder["sock"] = conn
+        if old is not None:
+            try:
+                old.close()
+            except OSError:
+                pass
+        force_idr_ev.set()
+
+
+def _keyboard_calib_loop(
+    calib_lock: threading.Lock,
+    calib: CalibState,
+    content_lock: threading.Lock,
+    content: ContentState,
+    opentrack: OpenTrackSender,
+    pose_sock_holder: dict[str, socket.socket | None],
+    stop_ev: threading.Event,
+) -> None:
+    """Non-blocking Windows console hotkeys to switch Phase 3 modes and calibrate JioDive optics."""
+    try:
+        import msvcrt
+    except ImportError:
+        return
+    if not sys.stdin or not sys.stdin.isatty():
+        return
+
+    print(
+        "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR | [G]=Gaze [F]=Format [[/]]=Arc | "
+        "[Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
+    )
+    while not stop_ev.is_set():
+        if not msvcrt.kbhit():
+            time.sleep(0.03)
+            continue
+        ch = msvcrt.getch()
+        action = 0
+        if ch in (b"\x00", b"\xe0"):
+            ext = msvcrt.getch()
+            key = {b"K": "left", b"M": "right", b"H": "up", b"P": "down"}.get(ext, "")
+        else:
+            key = ch.decode("ascii", errors="ignore").lower()
+
+        if key in ("1", "2", "3", "4", "g", "f", "[", "]", " ", ",", ".", "h"):
+            if key == "h":
+                on = opentrack.toggle()
+                print(f"[opentrack] UDP {opentrack.host}:{opentrack.port} -> {'ON' if on else 'OFF'}")
+                continue
+            with content_lock:
+                if key == "1":
+                    content.mode = "scene"
+                    print("[mode] switched to 3D Scene")
+                elif key == "2":
+                    content.mode = "desktop"
+                    print(f"[mode] switched to Virtual Desktop Cinema ({content.desktop_layout}, arc={content.screen_arc_deg:.0f}deg)")
+                elif key == "3":
+                    content.mode = "media"
+                    print(f"[mode] switched to VR Media Player (layout={content.media_layout})")
+                elif key == "4":
+                    content.mode = "steamvr"
+                    print("[mode] switched to SteamVR DirectMode Bridge")
+                elif key == "g":
+                    content.gaze_enabled = not content.gaze_enabled
+                    print(f"[gaze] hands-free gaze clicker -> {'ON' if content.gaze_enabled else 'OFF'}")
+                elif key == "f":
+                    if content.mode == "desktop":
+                        idx = DESKTOP_LAYOUTS.index(content.desktop_layout) if content.desktop_layout in DESKTOP_LAYOUTS else 0
+                        content.desktop_layout = DESKTOP_LAYOUTS[(idx + 1) % len(DESKTOP_LAYOUTS)]
+                        print(f"[mode] desktop stereo layout -> {content.desktop_layout}")
+                    elif content.mode == "media":
+                        content.cycle_media_layout_req = True
+                elif key == "[":
+                    content.screen_arc_deg = max(55.0, round(content.screen_arc_deg - 5.0, 1))
+                    print(f"[mode] cinema arc -> {content.screen_arc_deg:.0f} deg")
+                elif key == "]":
+                    content.screen_arc_deg = min(155.0, round(content.screen_arc_deg + 5.0, 1))
+                    print(f"[mode] cinema arc -> {content.screen_arc_deg:.0f} deg")
+                elif key == " ":
+                    content.toggle_pause_req = True
+                elif key == ",":
+                    content.seek_delta_sec -= 10.0
+                elif key == ".":
+                    content.seek_delta_sec += 10.0
+            continue
+
+        changed = True
+        should_save = True
+        with calib_lock:
+            if key in ("a", "left"):
+                calib.screen_ipd_mm = max(52.0, round(calib.screen_ipd_mm - 0.5, 2))
+            elif key in ("d", "right"):
+                calib.screen_ipd_mm = min(78.0, round(calib.screen_ipd_mm + 0.5, 2))
+            elif key in ("w", "up"):
+                calib.zoom = min(1.30, round(calib.zoom + 0.02, 3))
+            elif key in ("s", "down"):
+                calib.zoom = max(0.55, round(calib.zoom - 0.02, 3))
+            elif key == "q":
+                calib.k1 = max(-0.25, round(calib.k1 - 0.02, 3))
+            elif key == "e":
+                calib.k1 = min(0.55, round(calib.k1 + 0.02, 3))
+            elif key == "y":
+                calib.k2 = max(-0.20, round(calib.k2 - 0.02, 3))
+            elif key == "u":
+                calib.k2 = min(0.30, round(calib.k2 + 0.02, 3))
+            elif key == "o":
+                calib.ca_offset = max(0.0, round(calib.ca_offset - 0.002, 4))
+            elif key == "p":
+                calib.ca_offset = min(0.04, round(calib.ca_offset + 0.002, 4))
+            elif key == "z":
+                calib.cam_ipd_mm = max(20.0, round(calib.cam_ipd_mm - 2.0, 1))
+            elif key == "x":
+                calib.cam_ipd_mm = min(120.0, round(calib.cam_ipd_mm + 2.0, 1))
+            elif key == "c":
+                calib.show_grid = not calib.show_grid
+                should_save = False
+            elif key == "r":
+                action = CALIB_ACTION_RECENTER
+                should_save = False
+            elif key == "t":
+                calib.atw_enabled = not calib.atw_enabled
+                action = CALIB_ACTION_TOGGLE_ATW
+            elif key == "v":
+                calib.warp_enabled = not calib.warp_enabled
+                action = CALIB_ACTION_TOGGLE_WARP
+            elif key == "m":
+                calib.predict_enabled = not calib.predict_enabled
+            elif key == "k":
+                save_calib(calib)
+                print(f"[calib] saved to {CALIB_PATH}")
+                should_save = False
+            else:
+                changed = False
+                should_save = False
+
+            if changed:
+                calib.seq += 1
+                pkt = CalibrationPacket(
+                    seq=calib.seq,
+                    screen_ipd_mm=calib.screen_ipd_mm,
+                    zoom=calib.zoom,
+                    k1=calib.k1,
+                    k2=calib.k2,
+                    cam_ipd_mm=calib.cam_ipd_mm,
+                    render_fov_deg=calib.render_fov_deg,
+                    view_fov_deg=calib.view_fov_deg,
+                    ca_offset=calib.ca_offset,
+                    action_flags=calib.build_action_flags(action),
+                ).pack()
+                if should_save:
+                    save_calib(calib)
+                sock = pose_sock_holder["sock"]
+                if sock is not None:
+                    try:
+                        sock.sendall(pkt)
+                    except OSError:
+                        pass
+                print(
+                    f"[calib] screenIPD={calib.screen_ipd_mm:.1f}mm | zoom={calib.zoom:.2f} | "
+                    f"k1={calib.k1:.2f} k2={calib.k2:.2f} CA={calib.ca_offset:.3f} | "
+                    f"camIPD={calib.cam_ipd_mm:.1f}mm | Grid={'ON' if calib.show_grid else 'OFF'} | "
+                    f"ATW={'ON' if calib.atw_enabled else 'OFF'} WARP={'ON' if calib.warp_enabled else 'OFF'} "
+                    f"PRED={'ON' if calib.predict_enabled else 'OFF'}"
+                    + (" | RECENTER" if action == CALIB_ACTION_RECENTER else "")
+                )
+
+
+def run_server(
+    width: int = 2340,
+    height: int = 1080,
+    fps: int = 60,
+    bitrate_mbps: float = 24.0,
+    codec: str = "hevc",
+    preset: str = "p1",
+    bind_host: str = "127.0.0.1",
+    use_adb: bool = True,
+    screen_ipd_mm: float | None = None,
+    cam_ipd_mm: float | None = None,
+    content_mode: str = "desktop",
+    media_input: str | None = None,
+    stereo_layout: str = "auto",
+    window_title: str | None = None,
+    screen_arc_deg: float = 105.0,
+    screen_distance_m: float = 1.9,
+    capture_max_width: int = 1920,
+    synthetic_desktop: bool = False,
+    opentrack_enabled: bool = False,
+    opentrack_host: str = "127.0.0.1",
+    opentrack_port: int = 4242,
+    adaptive_bitrate: bool = True,
+    gaze_enabled: bool = True,
+) -> None:
+    if use_adb:
+        setup_adb_reverse(POSE_PORT, VIDEO_PORT)
+
+    is_wifi = bind_host != "127.0.0.1"
+    beacon: WifiDiscoveryBeacon | None = None
+    if is_wifi:
+        beacon = WifiDiscoveryBeacon(POSE_PORT, VIDEO_PORT, DISCOVERY_PORT)
+        ips = beacon.start()
+        ip_list = ", ".join(ips) if ips else bind_host
+        print(f"[wifi] UDP discovery active on port {DISCOVERY_PORT} | Connect phone to Wi-Fi IP: {ip_list}")
+        try:
+            wres = subprocess.run(
+                ["netsh", "wlan", "show", "interfaces"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if "2.4 GHz" in wres.stdout:
+                print(
+                    "[wifi] NOTICE: PC Wi-Fi is on 2.4 GHz (lower throughput & higher jitter). "
+                    "For best 60fps wireless VR, turn on Windows 5 GHz Mobile Hotspot or connect both devices to 5 GHz."
+                )
+        except Exception:
+            pass
+        print("[wifi] Tip: if phone says WAIT, allow Python in Windows Firewall (Private/Public) or use Mobile Hotspot.")
+
+    calib = load_calib()
+    if screen_ipd_mm is not None:
+        calib.screen_ipd_mm = screen_ipd_mm
+    if cam_ipd_mm is not None:
+        calib.cam_ipd_mm = cam_ipd_mm
+    print(
+        f"[calib] loaded profile: screenIPD={calib.screen_ipd_mm:.1f}mm zoom={calib.zoom:.2f} "
+        f"k1={calib.k1:.2f} k2={calib.k2:.2f} CA={calib.ca_offset:.3f} camIPD={calib.cam_ipd_mm:.1f}mm "
+        f"renderFOV={calib.render_fov_deg:.0f} viewFOV={calib.view_fov_deg:.0f}"
+    )
+
+    renderer = StereoTestRenderer(
+        width=width,
+        height=height,
+        fov_y_deg=calib.render_fov_deg,
+        ipd_m=calib.cam_ipd_mm * 0.001,
+    )
+    print(f"[gpu] GL_RENDERER: {renderer.gl_renderer}")
+    if "NVIDIA" not in renderer.gl_renderer.upper():
+        print("[gpu] WARNING: GL context is not on NVIDIA GPU; check Optimus / SHIM_MCCOMPAT.")
+
+    encoder = NvencZeroLatencyEncoder(
+        width=width,
+        height=height,
+        fps=fps,
+        bitrate_mbps=bitrate_mbps,
+        codec=codec,
+        preset=preset,
+        gop_sec=1.0 if is_wifi else 2.0,
+    )
+    print(f"[enc] {codec}_nvenc {width}x{height}@{fps}fps CBR {bitrate_mbps:.1f} Mbps preset={preset}")
+
+    pose_srv = _bind_tcp_listener(bind_host, POSE_PORT)
+    video_srv = _bind_tcp_listener(bind_host, VIDEO_PORT)
+
+    pose_lock = threading.Lock()
+    pose = PoseState()
+    calib_lock = threading.Lock()
+    content_lock = threading.Lock()
+    init_desk_layout = stereo_layout if stereo_layout in DESKTOP_LAYOUTS else "flat"
+    init_media_layout = stereo_layout if (stereo_layout == "auto" or stereo_layout in MEDIA_LAYOUTS) else "auto"
+    content = ContentState(
+        mode=content_mode,
+        desktop_layout=init_desk_layout,
+        media_layout=init_media_layout,
+        screen_arc_deg=screen_arc_deg,
+        screen_distance_m=screen_distance_m,
+        media_path=media_input,
+        window_title=window_title,
+        capture_max_width=capture_max_width,
+        synthetic_desktop=synthetic_desktop,
+        gaze_enabled=gaze_enabled,
+    )
+    gaze = GazeMouseController(enabled=gaze_enabled)
+    steamvr = SteamVRBridge()
+    steamvr.open()
+    opentrack = OpenTrackSender(host=opentrack_host, port=opentrack_port, enabled=opentrack_enabled)
+    if opentrack.enabled:
+        print(f"[opentrack] streaming 3DoF Euler UDP to {opentrack.host}:{opentrack.port}")
+    print(f"[mode] initial content mode: {content.mode}" + (f" ({media_input})" if media_input else ""))
+    pose_sock_holder: dict[str, socket.socket | None] = {"sock": None}
+    client_lock = threading.Lock()
+    client_holder: dict[str, socket.socket | None] = {"sock": None}
+    force_idr_ev = threading.Event()
+    stop_ev = threading.Event()
+
+    # Double-buffer queues so GPU render & NVENC encode run concurrently
+    free_q: queue.Queue[RenderSlot] = queue.Queue(maxsize=2)
+    ready_q: queue.Queue[RenderSlot] = queue.Queue(maxsize=2)
+    y_len = width * height
+    uv_len = width * (height // 2)
+    free_q.put(RenderSlot(bytearray(y_len), bytearray(uv_len)))
+    free_q.put(RenderSlot(bytearray(y_len), bytearray(uv_len)))
+
+    codec_flag = FLAG_CODEC_HEVC if codec == "hevc" else 0
+
+    def _encode_send_loop() -> None:
+        stat_t0 = time.perf_counter()
+        stat_frames = 0
+        stat_bytes = 0
+        stat_render_ms = 0.0
+        stat_enc_ms = 0.0
+        stat_tx_ms = 0.0
+        last_pose_pkts = 0
+        base_bps = float(bitrate_mbps)
+        cur_bps = base_bps
+        slow_tx_streak = 0
+        fast_tx_streak = 0
+
+        while not stop_ev.is_set():
+            try:
+                slot = ready_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            with client_lock:
+                v_sock = client_holder["sock"]
+
+            if v_sock is None:
+                free_q.put(slot)
+                continue
+
+            need_idr = force_idr_ev.is_set()
+            if need_idr:
+                force_idr_ev.clear()
+
+            t_e0 = time.perf_counter()
+            payload, is_key = encoder.encode_buffers(slot.y_buf, slot.uv_buf, force_idr=need_idr)
+            t_e1 = time.perf_counter()
+
+            tx_ms = 0.0
+            if payload:
+                flags = codec_flag | (FLAG_KEYFRAME if is_key else 0)
+                hdr = VideoFrameHeader(
+                    frame_id=slot.frame_id,
+                    echo_seq_id=slot.seq_id,
+                    flags=flags,
+                    echo_client_ts_ns=slot.echo_ts,
+                    pose_qw=slot.qw,
+                    pose_qx=slot.qx,
+                    pose_qy=slot.qy,
+                    pose_qz=slot.qz,
+                    payload_len=len(payload),
+                ).pack()
+                t_tx0 = time.perf_counter()
+                try:
+                    v_sock.sendall(hdr + payload)
+                    tx_ms = (time.perf_counter() - t_tx0) * 1000.0
+                except OSError as exc:
+                    with client_lock:
+                        replaced = client_holder["sock"] is not v_sock
+                        if not replaced:
+                            client_holder["sock"] = None
+                    if not replaced:
+                        print(f"[video] client disconnected ({exc}); waiting for reconnect")
+                    try:
+                        v_sock.close()
+                    except OSError:
+                        pass
+
+                if adaptive_bitrate and tx_ms > 0.0:
+                    min_bps = 4.5 if is_wifi else 8.0
+                    if tx_ms > 12.0:
+                        slow_tx_streak += 1
+                        fast_tx_streak = 0
+                        if slow_tx_streak >= 2 and cur_bps > min_bps:
+                            cur_bps = round(max(min_bps, cur_bps * 0.72), 1)
+                            encoder.set_bitrate_mbps(cur_bps)
+                            slow_tx_streak = 0
+                            force_idr_ev.set()
+                            print(f"[wifi] tx stall ({tx_ms:.1f}ms) -> bitrate adapted to {cur_bps:.1f} Mbps")
+                        elif tx_ms > 45.0:
+                            force_idr_ev.set()
+                    else:
+                        slow_tx_streak = 0
+                        if cur_bps < base_bps and tx_ms < 5.0:
+                            fast_tx_streak += 1
+                            if fast_tx_streak >= fps * 4:
+                                cur_bps = round(min(base_bps, cur_bps * 1.15 + 0.5), 1)
+                                encoder.set_bitrate_mbps(cur_bps)
+                                fast_tx_streak = 0
+                                print(f"[wifi] link recovered -> bitrate raised to {cur_bps:.1f} Mbps")
+                        else:
+                            fast_tx_streak = 0
+
+            stat_frames += 1
+            stat_bytes += len(payload)
+            stat_render_ms += slot.render_ms
+            stat_enc_ms += (t_e1 - t_e0) * 1000.0
+            stat_tx_ms += tx_ms
+            last_seq = slot.seq_id
+            free_q.put(slot)
+
+            dt_stat = t_e1 - stat_t0
+            if dt_stat >= 1.0:
+                with pose_lock:
+                    total_pose = pose.packets_received
+                pose_hz = (total_pose - last_pose_pkts) / dt_stat
+                last_pose_pkts = total_pose
+                fps_actual = stat_frames / dt_stat
+                mbps = (stat_bytes * 8.0) / (dt_stat * 1_000_000.0)
+                print(
+                    f"[stat] fps={fps_actual:5.1f} | render={stat_render_ms/stat_frames:4.2f}ms "
+                    f"| nvenc={stat_enc_ms/stat_frames:4.2f}ms | tx={stat_tx_ms/stat_frames:4.2f}ms "
+                    f"| stream={mbps:5.2f} Mbps (tgt {cur_bps:.0f}M) | pose={pose_hz:5.1f} Hz (seq={last_seq})"
+                )
+                stat_t0 = t_e1
+                stat_frames = 0
+                stat_bytes = 0
+                stat_render_ms = 0.0
+                stat_enc_ms = 0.0
+                stat_tx_ms = 0.0
+
+    t_pose = threading.Thread(
+        target=_pose_accept_loop,
+        args=(pose_srv, pose_lock, pose, pose_sock_holder, calib_lock, calib, content_lock, content, gaze, steamvr, opentrack, stop_ev),
+        daemon=True,
+    )
+    t_video = threading.Thread(
+        target=_video_accept_loop,
+        args=(video_srv, client_lock, client_holder, force_idr_ev, stop_ev, is_wifi),
+        daemon=True,
+    )
+    t_enc = threading.Thread(target=_encode_send_loop, daemon=True)
+    t_keys = threading.Thread(
+        target=_keyboard_calib_loop,
+        args=(calib_lock, calib, content_lock, content, opentrack, pose_sock_holder, stop_ev),
+        daemon=True,
+    )
+    t_pose.start()
+    t_video.start()
+    t_enc.start()
+    t_keys.start()
+
+    print(f"[net] listening on {bind_host}:{POSE_PORT} (pose+calib) and {bind_host}:{VIDEO_PORT} (video)")
+    print("[net] waiting for Android client... (Ctrl+C to stop)")
+
+    frame_period = 1.0 / float(fps)
+    capturer: DesktopCapturer | None = None
+    media_player: MediaPlayer | None = None
+    last_desk_seq = -1
+    last_media_seq = -1
+    last_sv_seq = -1
+    frame_id = 0
+    t_start = time.perf_counter()
+    next_deadline = t_start
+
+    try:
+        while not stop_ev.is_set():
+            now = time.perf_counter()
+            if now < next_deadline:
+                sleep_s = next_deadline - now
+                if sleep_s > 0.002:
+                    time.sleep(sleep_s - 0.001)
+                while time.perf_counter() < next_deadline:
+                    pass
+            next_deadline += frame_period
+            if time.perf_counter() - next_deadline > frame_period * 3:
+                next_deadline = time.perf_counter() + frame_period
+
+            with client_lock:
+                has_client = client_holder["sock"] is not None
+
+            if not has_client:
+                time.sleep(0.02)
+                next_deadline = time.perf_counter() + frame_period
+                continue
+
+            try:
+                slot = free_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+            with calib_lock:
+                renderer.ipd_m = calib.cam_ipd_mm * 0.001
+                renderer.set_fov_y(calib.render_fov_deg)
+
+            with content_lock:
+                cur_mode = content.mode
+                desk_layout = content.desktop_layout
+                gaze_on = content.gaze_enabled
+                gaze_follow = content.gaze_follow
+                renderer.screen_arc_deg = content.screen_arc_deg
+                renderer.screen_distance_m = content.screen_distance_m
+                toggle_pause = content.toggle_pause_req
+                content.toggle_pause_req = False
+                seek_delta = content.seek_delta_sec
+                content.seek_delta_sec = 0.0
+                cycle_layout = content.cycle_media_layout_req
+                content.cycle_media_layout_req = False
+
+            gaze.enabled = gaze_on
+            renderer.gaze_active = False
+
+            with pose_lock:
+                seq_id = pose.seq_id
+                echo_ts = pose.client_ts_ns
+                qw, qx, qy, qz = pose.qw, pose.qx, pose.qy, pose.qz
+
+            if cur_mode == "desktop":
+                if capturer is None:
+                    capturer = DesktopCapturer(
+                        fps=fps,
+                        max_width=content.capture_max_width,
+                        window_title=content.window_title,
+                        synthetic=content.synthetic_desktop,
+                    )
+                    capturer.start()
+                    last_desk_seq = -1
+                prev_backend = capturer.backend
+                d_seq, d_w, d_h, d_bytes = capturer.get_latest_frame()
+                if capturer.backend != prev_backend:
+                    print(f"[desktop] active capture backend={capturer.backend} ({d_w}x{d_h})")
+                if d_seq != last_desk_seq:
+                    renderer.upload_bgra(d_w, d_h, d_bytes)
+                    last_desk_seq = d_seq
+                apply_projection_layout(renderer, "desktop", desk_layout)
+                hit = gaze.update_gaze(
+                    (qw, qx, qy, qz),
+                    renderer.screen_arc_deg,
+                    renderer.screen_distance_m,
+                    renderer.src_aspect,
+                    renderer.cinema_stereo,
+                    follow_cursor=gaze_follow,
+                )
+                renderer.gaze_uv = (hit.u, hit.v)
+                renderer.gaze_active = hit.hit and gaze_on
+            elif cur_mode == "steamvr":
+                sv_frame = steamvr.read_latest_frame()
+                if sv_frame is None:
+                    steamvr.wait_for_frame(4)
+                    sv_frame = steamvr.read_latest_frame()
+                if sv_frame is not None:
+                    sv_seq, sv_w, sv_h, sv_fmt, sv_bytes = sv_frame
+                    if sv_seq != last_sv_seq:
+                        renderer.upload_bgra(
+                            sv_w, sv_h, sv_bytes, pixel_format="BGRA" if sv_fmt == 0 else "RGBA"
+                        )
+                        last_sv_seq = sv_seq
+                if last_sv_seq > 0:
+                    apply_projection_layout(renderer, "steamvr", "sbs_immersive")
+                else:
+                    apply_projection_layout(renderer, "scene", "flat")
+            elif cur_mode == "media":
+                if media_player is None:
+                    media_player = MediaPlayer(
+                        source=content.media_path,
+                        layout=content.media_layout,
+                        loop=True,
+                    )
+                    last_media_seq = -1
+                    if content.media_path:
+                        print(f"[media] playing {content.media_path} (layout={media_player.layout})")
+                    else:
+                        print(
+                            f"[media] built-in {media_player.layout} demo active "
+                            f"(pass --input \"path\\to\\video.mp4\" to play a real movie)"
+                        )
+                if cycle_layout:
+                    new_l = media_player.cycle_layout()
+                    with content_lock:
+                        content.media_layout = new_l
+                    print(f"[media] layout -> {new_l}")
+                if toggle_pause:
+                    p = media_player.toggle_pause()
+                    print(f"[media] {'PAUSED' if p else 'PLAYING'}")
+                if abs(seek_delta) > 0.1:
+                    media_player.seek(seek_delta)
+                mf = media_player.get_frame()
+                if mf.seq != last_media_seq:
+                    if mf.is_yuv:
+                        renderer.upload_yuv420p(mf.width, mf.height, mf.y_bytes, mf.u_bytes, mf.v_bytes)
+                    else:
+                        renderer.upload_bgra(mf.width, mf.height, mf.bgra_bytes)
+                    last_media_seq = mf.seq
+                apply_projection_layout(renderer, "media", mf.layout)
+            else:
+                apply_projection_layout(renderer, "scene", "flat")
+
+            t_r0 = time.perf_counter()
+            renderer.render_nv12((qw, qx, qy, qz), t_r0 - t_start, slot.y_buf, slot.uv_buf)
+            t_r1 = time.perf_counter()
+
+            slot.frame_id = frame_id
+            slot.seq_id = seq_id
+            slot.echo_ts = echo_ts
+            slot.qw, slot.qx, slot.qy, slot.qz = qw, qx, qy, qz
+            slot.render_ms = (t_r1 - t_r0) * 1000.0
+            ready_q.put(slot)
+            frame_id += 1
+    except KeyboardInterrupt:
+        print("\n[host] shutting down...")
+    finally:
+        stop_ev.set()
+        t_enc.join(timeout=1.0)
+        if beacon is not None:
+            beacon.stop()
+        if capturer is not None:
+            capturer.stop()
+        if media_player is not None:
+            media_player.close()
+        steamvr.close()
+        opentrack.close()
+        for s in (pose_srv, video_srv):
+            try:
+                s.close()
+            except OSError:
+                pass
+        with client_lock:
+            if client_holder["sock"] is not None:
+                try:
+                    client_holder["sock"].close()
+                except OSError:
+                    pass
+        encoder.close()
+        renderer.close()
+
+
+def resolve_cli_mode_and_input(
+    mode: str | None,
+    input_tokens: list[str] | None,
+    positional_tokens: list[str] | None,
+) -> tuple[str, str | None]:
+    """Resolve Mode B path from quoted/unquoted/positional CLI arguments cleanly."""
+    raw_tokens = input_tokens or positional_tokens or []
+    joined = " ".join(raw_tokens).strip()
+    if len(joined) >= 2 and ((joined[0] == '"' and joined[-1] == '"') or (joined[0] == "'" and joined[-1] == "'")):
+        joined = joined[1:-1]
+    media_input = joined if joined else None
+    resolved_mode = mode if mode is not None else ("media" if media_input is not None else "desktop")
+    return (resolved_mode, media_input)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="t-8-VR PC stereo renderer and NVENC streamer")
+    parser.add_argument("positional_input", nargs="*", help="Optional video file path (auto-activates --mode media)")
+    parser.add_argument("--mode", choices=("scene", "desktop", "media", "steamvr"), default=None, help="Content source (default: desktop, or media when file given)")
+    parser.add_argument("--input", nargs="+", default=None, help="Video file/URL for --mode media (omit for built-in stereo VR180 demo)")
+    parser.add_argument("--stereo", default="auto", help="Stereo/projection layout: auto, flat, sbs, ou, sbs_immersive, vr180, vr360, vr360_tb")
+    parser.add_argument("--window", default=None, help="Optional window title filter for --mode desktop")
+    parser.add_argument("--wifi", action="store_true", help="Stream over 5 GHz Wi-Fi instead of USB (UDP auto-discovery)")
+    parser.add_argument("--opentrack", action="store_true", help="Stream 3DoF head orientation over OpenTrack UDP")
+    parser.add_argument("--no-gaze", action="store_true", help="Disable JioDive clicker / gaze mouse control")
+    parser.add_argument("--arc", type=float, default=105.0, help="Curved cinema screen horizontal arc in degrees (default: 105)")
+    parser.add_argument("--distance", type=float, default=1.9, help="Virtual cinema viewing distance in meters (default: 1.9)")
+    parser.add_argument("--fps", type=int, default=60, help="Target stream FPS (default: 60)")
+    parser.add_argument("--bitrate", type=float, default=None, help="Target CBR bitrate in Mbps (default: 24 USB, 10 Wi-Fi)")
+    parser.add_argument("--codec", choices=("hevc", "h264"), default="hevc", help="Hardware NVENC codec (default: hevc)")
+    parser.add_argument("--width", type=int, default=2340, help=argparse.SUPPRESS)
+    parser.add_argument("--height", type=int, default=1080, help=argparse.SUPPRESS)
+    parser.add_argument("--preset", default="p1", help=argparse.SUPPRESS)
+    parser.add_argument("--bind", default="127.0.0.1", help=argparse.SUPPRESS)
+    parser.add_argument("--no-adaptive", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--screen-ipd", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--cam-ipd", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--no-adb", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--capture-width", type=int, default=1920, help=argparse.SUPPRESS)
+    parser.add_argument("--synthetic-desktop", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--opentrack-host", default="127.0.0.1", help=argparse.SUPPRESS)
+    parser.add_argument("--opentrack-port", type=int, default=4242, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    resolved_mode, media_input = resolve_cli_mode_and_input(args.mode, args.input, args.positional_input)
+    if media_input is not None and "://" not in media_input and not Path(media_input).is_file():
+        raise SystemExit(f"[media] Error: file not found: {media_input}")
+
+    bind_host = "0.0.0.0" if args.wifi else args.bind
+    use_adb = not args.no_adb and not args.wifi and bind_host == "127.0.0.1"
+    is_wifi = bind_host != "127.0.0.1"
+    bitrate_mbps = args.bitrate if args.bitrate is not None else (10.0 if is_wifi else 24.0)
+    run_server(
+        width=args.width,
+        height=args.height,
+        fps=args.fps,
+        bitrate_mbps=bitrate_mbps,
+        codec=args.codec,
+        preset=args.preset,
+        bind_host=bind_host,
+        use_adb=use_adb,
+        screen_ipd_mm=args.screen_ipd,
+        cam_ipd_mm=args.cam_ipd,
+        content_mode=resolved_mode,
+        media_input=media_input,
+        stereo_layout=args.stereo,
+        window_title=args.window,
+        screen_arc_deg=args.arc,
+        screen_distance_m=args.distance,
+        capture_max_width=args.capture_width,
+        synthetic_desktop=args.synthetic_desktop,
+        opentrack_enabled=args.opentrack,
+        opentrack_host=args.opentrack_host,
+        opentrack_port=args.opentrack_port,
+        adaptive_bitrate=not args.no_adaptive,
+        gaze_enabled=not args.no_gaze,
+    )
+
+
+if __name__ == "__main__":
+    main()

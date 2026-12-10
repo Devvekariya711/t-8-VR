@@ -1,0 +1,382 @@
+package com.t8vr.client
+
+import android.graphics.SurfaceTexture
+import android.opengl.GLES11Ext
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
+import android.util.Log
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.tan
+
+class VrGlRenderer(
+    private val imuTracker: ImuTracker,
+    private val metaRing: FrameMetaRing,
+    private val onSurfaceReady: (Surface) -> Unit,
+) : GLSurfaceView.Renderer {
+
+    @Volatile var atwEnabled = true
+    @Volatile var lensWarpEnabled = true
+    @Volatile var predictEnabled = true
+    @Volatile var gridEnabled = false
+    @Volatile var screenIpdMm = 74.0f
+    @Volatile var zoom = 1.11f
+    @Volatile var k1 = 0.25f
+    @Volatile var k2 = 0.06f
+    @Volatile var caOffset = 0.0f
+    @Volatile var renderFovDeg = 110.0f
+    @Volatile var viewFovDeg = 96.0f
+    @Volatile var renderAspect = 1.0f
+    @Volatile var pxPerMm = 15.294f
+    @Volatile var renderFps = 0f
+    @Volatile var echoLatencyMs = 0f
+    @Volatile var drawSubmitMs = 0f
+
+    private var surfaceTexture: SurfaceTexture? = null
+    private var oesTexId = 0
+    private var program = 0
+
+    private var uStMatrixLoc = -1
+    private var uEyeIndexLoc = -1
+    private var uAtwEnabledLoc = -1
+    private var uLensWarpEnabledLoc = -1
+    private var uDeltaRotLoc = -1
+    private var uTanRenderLoc = -1
+    private var uTanViewLoc = -1
+    private var uDistortionLoc = -1
+    private var uCenterShiftLoc = -1
+    private var uZoomLoc = -1
+    private var uEyeAspectLoc = -1
+    private var uCaOffsetLoc = -1
+    private var uGridEnabledLoc = -1
+    private var uTexLoc = -1
+
+    private var viewW = 2340
+    private var viewH = 1080
+    private val stMatrix = FloatArray(16)
+    private val nowPose = FloatArray(4)
+    private val deltaRot = FloatArray(9)
+
+    private var fpsStartNs = 0L
+    private var fpsCount = 0
+    private var lastMeasuredTsNs = -1L
+
+    private val quadBuf: FloatBuffer = ByteBuffer
+        .allocateDirect(4 * 4 * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .apply {
+            put(
+                floatArrayOf(
+                    -1f, -1f, 0f, 0f,
+                     1f, -1f, 1f, 0f,
+                    -1f,  1f, 0f, 1f,
+                     1f,  1f, 1f, 1f,
+                ),
+            )
+            position(0)
+        }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+
+        val texIds = IntArray(1)
+        GLES30.glGenTextures(1, texIds, 0)
+        oesTexId = texIds[0]
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        Matrix.setIdentityM(stMatrix, 0)
+        val st = SurfaceTexture(oesTexId)
+        surfaceTexture = st
+
+        program = buildProgram(VERT_SRC, FRAG_SRC)
+        uStMatrixLoc = GLES30.glGetUniformLocation(program, "u_st_matrix")
+        uEyeIndexLoc = GLES30.glGetUniformLocation(program, "u_eye_index")
+        uAtwEnabledLoc = GLES30.glGetUniformLocation(program, "u_atw_enabled")
+        uLensWarpEnabledLoc = GLES30.glGetUniformLocation(program, "u_lens_warp_enabled")
+        uDeltaRotLoc = GLES30.glGetUniformLocation(program, "u_delta_rot")
+        uTanRenderLoc = GLES30.glGetUniformLocation(program, "u_tan_render")
+        uTanViewLoc = GLES30.glGetUniformLocation(program, "u_tan_view")
+        uDistortionLoc = GLES30.glGetUniformLocation(program, "u_distortion")
+        uCenterShiftLoc = GLES30.glGetUniformLocation(program, "u_center_shift")
+        uZoomLoc = GLES30.glGetUniformLocation(program, "u_zoom")
+        uEyeAspectLoc = GLES30.glGetUniformLocation(program, "u_eye_aspect")
+        uCaOffsetLoc = GLES30.glGetUniformLocation(program, "u_ca_offset")
+        uGridEnabledLoc = GLES30.glGetUniformLocation(program, "u_grid_enabled")
+        uTexLoc = GLES30.glGetUniformLocation(program, "u_tex")
+
+        onSurfaceReady(Surface(st))
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewW = width
+        viewH = height
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        val nowNs = System.nanoTime()
+        if (fpsStartNs == 0L) fpsStartNs = nowNs
+        fpsCount++
+        val dt = nowNs - fpsStartNs
+        if (dt >= 1_000_000_000L) {
+            renderFps = fpsCount * 1_000_000_000f / dt
+            fpsCount = 0
+            fpsStartNs = nowNs
+        }
+
+        val st = surfaceTexture ?: return
+        try {
+            st.updateTexImage()
+            st.getTransformMatrix(stMatrix)
+        } catch (_: Exception) {
+        }
+
+        val tsNs = st.timestamp
+        val frameId = ((tsNs + 5_000_000L) / 10_000_000L).toInt()
+        val meta = metaRing.find(frameId)
+        if (tsNs != lastMeasuredTsNs && meta != null && meta.echoClientTsNs > 0L) {
+            lastMeasuredTsNs = tsNs
+            val rttMs = (nowNs - meta.echoClientTsNs) / 1_000_000f
+            if (rttMs in 0.5f..500f) {
+                echoLatencyMs = if (echoLatencyMs == 0f) rttMs else echoLatencyMs * 0.85f + rttMs * 0.15f
+            }
+        }
+
+        if (atwEnabled && meta != null) {
+            if (predictEnabled) {
+                imuTracker.getPredictedPose(0.005f, nowPose)
+            } else {
+                imuTracker.getLatestPose(nowPose)
+            }
+            QuatMath.computeAtwDeltaMat3(
+                meta.qw, meta.qx, meta.qy, meta.qz,
+                nowPose[0], nowPose[1], nowPose[2], nowPose[3],
+                deltaRot,
+            )
+        } else {
+            deltaRot[0] = 1f; deltaRot[1] = 0f; deltaRot[2] = 0f
+            deltaRot[3] = 0f; deltaRot[4] = 1f; deltaRot[5] = 0f
+            deltaRot[6] = 0f; deltaRot[7] = 0f; deltaRot[8] = 1f
+        }
+
+        val drawT0 = System.nanoTime()
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        GLES30.glUseProgram(program)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES30.glUniform1i(uTexLoc, 0)
+        GLES30.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
+        GLES30.glUniform1i(uAtwEnabledLoc, if (atwEnabled) 1 else 0)
+        GLES30.glUniform1i(uLensWarpEnabledLoc, if (lensWarpEnabled) 1 else 0)
+        GLES30.glUniformMatrix3fv(uDeltaRotLoc, 1, false, deltaRot, 0)
+
+        val eyeAspect = (viewW * 0.5f) / viewH.coerceAtLeast(1)
+        val tanViewY = tan(Math.toRadians(viewFovDeg * 0.5)).toFloat()
+        val tanViewX = tanViewY * eyeAspect
+        val tanRenderY = tan(Math.toRadians(renderFovDeg * 0.5)).toFloat()
+        val tanRenderX = tanRenderY * renderAspect
+
+        val halfScreenMm = (viewW * 0.5f) / pxPerMm.coerceAtLeast(1f)
+        val centerShiftNdc = (1.0f - (screenIpdMm / halfScreenMm)).coerceIn(-0.45f, 0.45f)
+
+        GLES30.glUniform2f(uTanRenderLoc, tanRenderX, tanRenderY)
+        GLES30.glUniform2f(uTanViewLoc, tanViewX, tanViewY)
+        GLES30.glUniform2f(uDistortionLoc, k1, k2)
+        GLES30.glUniform1f(uCenterShiftLoc, centerShiftNdc)
+        GLES30.glUniform1f(uZoomLoc, zoom)
+        GLES30.glUniform1f(uEyeAspectLoc, eyeAspect)
+        GLES30.glUniform1f(uCaOffsetLoc, caOffset)
+        GLES30.glUniform1i(uGridEnabledLoc, if (gridEnabled) 1 else 0)
+
+        quadBuf.position(0)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, quadBuf)
+        quadBuf.position(2)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, quadBuf)
+
+        val halfW = viewW / 2
+        GLES30.glViewport(0, 0, halfW, viewH)
+        GLES30.glUniform1i(uEyeIndexLoc, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES30.glViewport(halfW, 0, viewW - halfW, viewH)
+        GLES30.glUniform1i(uEyeIndexLoc, 1)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES30.glDisableVertexAttribArray(0)
+        GLES30.glDisableVertexAttribArray(1)
+
+        val subMs = (System.nanoTime() - drawT0) / 1_000_000f
+        drawSubmitMs = if (drawSubmitMs == 0f) subMs else drawSubmitMs * 0.9f + subMs * 0.1f
+    }
+
+    private fun buildProgram(vertSrc: String, fragSrc: String): Int {
+        val vs = compileShader(GLES30.GL_VERTEX_SHADER, vertSrc)
+        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fragSrc)
+        val prog = GLES30.glCreateProgram()
+        GLES30.glAttachShader(prog, vs)
+        GLES30.glAttachShader(prog, fs)
+        GLES30.glBindAttribLocation(prog, 0, "a_pos")
+        GLES30.glBindAttribLocation(prog, 1, "a_uv")
+        GLES30.glLinkProgram(prog)
+        val status = IntArray(1)
+        GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, status, 0)
+        if (status[0] == 0) {
+            Log.e("T8VR", "GL link error: ${GLES30.glGetProgramInfoLog(prog)}")
+        }
+        return prog
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES30.glCreateShader(type)
+        GLES30.glShaderSource(shader, src)
+        GLES30.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            Log.e("T8VR", "GL shader error ($type): ${GLES30.glGetShaderInfoLog(shader)}")
+        }
+        return shader
+    }
+
+    companion object {
+        private const val VERT_SRC = """#version 300 es
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+out vec2 v_ndc;
+void main() {
+    v_ndc = a_pos;
+    gl_Position = vec4(a_pos, 0.0, 1.0);
+}"""
+
+        private val FRAG_SRC = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision highp float;
+
+uniform samplerExternalOES u_tex;
+uniform mat4 u_st_matrix;
+uniform int u_eye_index;
+uniform int u_atw_enabled;
+uniform int u_lens_warp_enabled;
+uniform mat3 u_delta_rot;
+uniform vec2 u_tan_render;
+uniform vec2 u_tan_view;
+uniform vec2 u_distortion;
+uniform float u_center_shift;
+uniform float u_zoom;
+uniform float u_eye_aspect;
+uniform float u_ca_offset;
+uniform int u_grid_enabled;
+
+in vec2 v_ndc;
+out vec4 frag_color;
+
+vec2 mapEyeUv(vec2 p_base, float dist_scale, float ch_scale) {
+    vec2 p = p_base;
+    if (u_lens_warp_enabled == 1) {
+        p *= dist_scale * ch_scale;
+    }
+    p /= max(u_zoom, 0.25);
+
+    if (u_atw_enabled == 1) {
+        vec3 ray_now = normalize(vec3(p.x * u_tan_view.x, p.y * u_tan_view.y, -1.0));
+        vec3 ray_frame = u_delta_rot * ray_now;
+        if (ray_frame.z >= -0.05) {
+            return vec2(-1.0, -1.0);
+        }
+        p = vec2(
+            ray_frame.x / (-ray_frame.z * u_tan_render.x),
+            ray_frame.y / (-ray_frame.z * u_tan_render.y)
+        );
+    } else {
+        p *= (u_tan_view / u_tan_render);
+    }
+    return p * 0.5 + 0.5;
+}
+
+vec4 sampleEye(vec2 eye_uv) {
+    if (eye_uv.x < 0.0 || eye_uv.x > 1.0 || eye_uv.y < 0.0 || eye_uv.y > 1.0) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    float sbs_u = (float(u_eye_index) + eye_uv.x) * 0.5;
+    vec2 st_uv = (u_st_matrix * vec4(sbs_u, eye_uv.y, 0.0, 1.0)).xy;
+    return texture(u_tex, st_uv);
+}
+
+void main() {
+    float shift_x = (u_eye_index == 0) ? u_center_shift : -u_center_shift;
+    vec2 p_base = vec2(v_ndc.x - shift_x, v_ndc.y);
+
+    float dist_scale = 1.0;
+    if (u_lens_warp_enabled == 1) {
+        vec2 pm = vec2(p_base.x * u_eye_aspect, p_base.y);
+        float r2 = dot(pm, pm);
+        dist_scale = 1.0 + u_distortion.x * r2 + u_distortion.y * r2 * r2;
+    }
+
+    vec4 col;
+    if (u_lens_warp_enabled == 1 && u_ca_offset > 0.0002) {
+        vec2 uv_r = mapEyeUv(p_base, dist_scale, 1.0 - u_ca_offset);
+        vec2 uv_g = mapEyeUv(p_base, dist_scale, 1.0);
+        vec2 uv_b = mapEyeUv(p_base, dist_scale, 1.0 + u_ca_offset);
+        if (uv_g.x < 0.0 || uv_g.x > 1.0 || uv_g.y < 0.0 || uv_g.y > 1.0) {
+            col = vec4(0.0, 0.0, 0.0, 1.0);
+        } else {
+            float r = sampleEye(uv_r).r;
+            float g = sampleEye(uv_g).g;
+            float b = sampleEye(uv_b).b;
+            col = vec4(r, g, b, 1.0);
+        }
+    } else {
+        col = sampleEye(mapEyeUv(p_base, dist_scale, 1.0));
+    }
+
+    // Head-locked calibration circle, crosshair & optical grid: stays dead-still even with ATW:ON.
+    if (u_grid_enabled == 1) {
+        vec2 p_grid = p_base;
+        if (u_lens_warp_enabled == 1) {
+            p_grid *= dist_scale;
+        }
+        p_grid /= max(u_zoom, 0.25);
+        vec2 p_eye = p_grid * (u_tan_view / u_tan_render);
+        vec2 m = vec2(p_grid.x * u_eye_aspect, p_grid.y) * (u_tan_view.y / u_tan_render.y);
+        float inside = step(abs(p_eye.x), 1.0) * step(abs(p_eye.y), 1.0);
+
+        float gx = abs(fract(m.x * 4.0 + 0.5) - 0.5) / max(fwidth(m.x * 4.0), 0.001);
+        float gy = abs(fract(m.y * 4.0 + 0.5) - 0.5) / max(fwidth(m.y * 4.0), 0.001);
+        float grid_line = (1.0 - clamp(min(gx, gy), 0.0, 1.0)) * inside;
+
+        float r = length(m);
+        float c1 = (1.0 - clamp(abs(r - 0.45) / max(fwidth(r), 0.002), 0.0, 1.0)) * inside;
+        float c2 = (1.0 - clamp(abs(r - 0.78) / max(fwidth(r), 0.002), 0.0, 1.0)) * inside;
+
+        float cross_h = step(abs(m.y), 0.006) * step(abs(m.x), 0.07);
+        float cross_v = step(abs(m.x), 0.006) * step(abs(m.y), 0.07);
+        float cross_mask = max(cross_h, cross_v);
+
+        float dot_mask = 1.0 - smoothstep(0.015, 0.022, r);
+        vec3 dot_col = (u_eye_index == 0) ? vec3(0.15, 0.95, 1.0) : vec3(1.0, 0.65, 0.15);
+
+        vec3 ov_col = vec3(0.92, 0.96, 1.0) * max(grid_line * 0.75, max(c1, c2) * 0.9);
+        ov_col = mix(ov_col, vec3(1.0), cross_mask);
+        ov_col = mix(ov_col, dot_col, dot_mask);
+        float ov_alpha = clamp(max(max(grid_line * 0.75, max(c1, c2) * 0.9), max(cross_mask, dot_mask)), 0.0, 1.0);
+        col.rgb = mix(col.rgb, ov_col, ov_alpha);
+    }
+
+    frag_color = col;
+}""".trimIndent()
+    }
+}

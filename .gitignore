@@ -1,0 +1,33 @@
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.log
+
+# Android / Gradle build & local SDK config
+android-client/.gradle/
+android-client/.kotlin/
+android-client/local.properties
+android-client/build/
+android-client/**/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# C++ / SteamVR build artifacts (rebuild via steamvr-driver/build_driver.ps1)
+steamvr-driver/build/
+steamvr-driver/t8vr/bin/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.exe
+*.dll
+
+# Scratch / OS files
+Thumbs.db
+.DS_Store
+scratch_*.csv
+smoke_matrix_*.csv

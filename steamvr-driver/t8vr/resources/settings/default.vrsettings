@@ -1,0 +1,11 @@
+{
+  "driver_t8vr": {
+    "enable": true,
+    "renderWidth": 2340,
+    "renderHeight": 1080,
+    "displayFrequency": 60,
+    "fovDeg": 96.0,
+    "ipdMeters": 0.064,
+    "enableController": true
+  }
+}

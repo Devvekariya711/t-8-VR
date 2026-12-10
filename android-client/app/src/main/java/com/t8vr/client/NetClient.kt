@@ -1,0 +1,397 @@
+package com.t8vr.client
+
+import android.content.Context
+import android.net.wifi.WifiManager
+import java.io.DataInputStream
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.Socket
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+
+class NetClient(
+    host: String = Protocol.DEFAULT_HOST,
+    private val onVideoFrame: (VideoFramePacket) -> Unit,
+    private val onConnectionChanged: (poseConnected: Boolean, videoConnected: Boolean) -> Unit,
+    private val onVideoReconnect: () -> Unit,
+    private val onCalibrationReceived: (CalibrationPacket) -> Unit,
+) {
+    private val running = AtomicBoolean(false)
+    private var poseThread: Thread? = null
+    private var videoThread: Thread? = null
+
+    @Volatile var targetHost: String = host
+        private set
+    @Volatile private var activePoseSock: Socket? = null
+    @Volatile private var activeVideoSock: Socket? = null
+
+    @Volatile var poseConnected = false
+    @Volatile var videoConnected = false
+    @Volatile var streamMbps = 0f
+    @Volatile var jitterMs = 0f
+
+    // Single-slot latest pose mailbox + lossless input event queue
+    private val poseLock = Object()
+    private var hasPendingPose = false
+    private val pendingInputs = ArrayDeque<ByteArray>()
+    private var inputSeq = 0
+    private var pendingSeq = 0
+    private var pendingTsNs = 0L
+    private var pendingW = 1f
+    private var pendingX = 0f
+    private var pendingY = 0f
+    private var pendingZ = 0f
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        poseThread = Thread({ poseLoop() }, "NetPoseThread").apply { start() }
+        videoThread = Thread({ videoLoop() }, "NetVideoThread").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+    }
+
+    fun stop() {
+        if (!running.compareAndSet(true, false)) return
+        synchronized(poseLock) {
+            poseLock.notifyAll()
+        }
+        poseThread?.interrupt()
+        videoThread?.interrupt()
+        closeActiveSockets()
+        poseThread?.join(500)
+        videoThread?.join(500)
+        poseThread = null
+        videoThread = null
+        poseConnected = false
+        videoConnected = false
+    }
+
+    fun setTargetHost(newHost: String) {
+        val clean = newHost.trim().ifEmpty { Protocol.DEFAULT_HOST }
+        if (clean == targetHost) return
+        targetHost = clean
+        jitterMs = 0f
+        closeActiveSockets()
+    }
+
+    private fun closeActiveSockets() {
+        try {
+            activePoseSock?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            activeVideoSock?.close()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun sendInputAction(action: Int, arg0: Float = 0f, arg1: Float = 0f, flags: Int = 0) {
+        if (!poseConnected) return
+        val pkt = ByteArray(Protocol.INPUT_PACKET_BYTES)
+        synchronized(poseLock) {
+            inputSeq += 1
+            Protocol.packInput(pkt, inputSeq, action, System.nanoTime(), arg0, arg1, flags)
+            if (pendingInputs.size >= 32) pendingInputs.removeFirst()
+            pendingInputs.addLast(pkt)
+            poseLock.notifyAll()
+        }
+    }
+
+    fun submitPose(seqId: Int, tsNs: Long, qw: Float, qx: Float, qy: Float, qz: Float) {
+        if (!poseConnected) return
+        synchronized(poseLock) {
+            pendingSeq = seqId
+            pendingTsNs = tsNs
+            pendingW = qw
+            pendingX = qx
+            pendingY = qy
+            pendingZ = qz
+            hasPendingPose = true
+            poseLock.notify()
+        }
+    }
+
+    private fun poseLoop() {
+        val pktBuf = ByteBuffer.allocate(Protocol.POSE_PACKET_BYTES)
+        val raw = pktBuf.array()
+
+        while (running.get()) {
+            var sock: Socket? = null
+            var calibReader: Thread? = null
+            try {
+                sock = Socket()
+                sock.tcpNoDelay = true
+                sock.connect(InetSocketAddress(targetHost, Protocol.POSE_PORT), 1000)
+                activePoseSock = sock
+                poseConnected = true
+                onConnectionChanged(poseConnected, videoConnected)
+                val activeSock = sock
+                val out = activeSock.getOutputStream()
+                val dis = DataInputStream(activeSock.getInputStream())
+
+                calibReader = Thread({
+                    val cBuf = ByteArray(Protocol.CALIB_PACKET_BYTES)
+                    try {
+                        while (running.get() && !activeSock.isClosed) {
+                            dis.readFully(cBuf)
+                            Protocol.unpackCalibration(cBuf)?.let(onCalibrationReceived)
+                        }
+                    } catch (_: Exception) {
+                    }
+                }, "NetCalibReadThread").apply { start() }
+
+                var lastPoseTxNs = 0L
+                val flushedInputs = ArrayList<ByteArray>(4)
+                while (running.get()) {
+                    var sendPose = false
+                    var seq = 0
+                    var ts = 0L
+                    var w = 1f
+                    var x = 0f
+                    var y = 0f
+                    var z = 0f
+                    flushedInputs.clear()
+                    synchronized(poseLock) {
+                        while (running.get() && !hasPendingPose && pendingInputs.isEmpty()) {
+                            poseLock.wait(200)
+                        }
+                        if (!running.get()) break
+                        while (pendingInputs.isNotEmpty()) {
+                            flushedInputs.add(pendingInputs.removeFirst())
+                        }
+                        if (hasPendingPose) {
+                            sendPose = true
+                            seq = pendingSeq
+                            ts = pendingTsNs
+                            w = pendingW
+                            x = pendingX
+                            y = pendingY
+                            z = pendingZ
+                            hasPendingPose = false
+                        }
+                    }
+                    for (inPkt in flushedInputs) {
+                        out.write(inPkt, 0, Protocol.INPUT_PACKET_BYTES)
+                    }
+                    if (!sendPose) continue
+                    // On Wi-Fi, cap TCP pose upload to ~80 Hz so reverse-channel ACKs do not choke video airtime.
+                    if (targetHost != Protocol.DEFAULT_HOST) {
+                        val nowNs = System.nanoTime()
+                        if (nowNs - lastPoseTxNs < 12_500_000L) {
+                            continue
+                        }
+                        lastPoseTxNs = nowNs
+                    }
+                    Protocol.packPose(pktBuf, seq, ts, w, x, y, z)
+                    out.write(raw, 0, Protocol.POSE_PACKET_BYTES)
+                }
+            } catch (_: Exception) {
+                poseConnected = false
+                onConnectionChanged(poseConnected, videoConnected)
+                try {
+                    Thread.sleep(400)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: IOException) {
+                }
+                if (activePoseSock === sock) activePoseSock = null
+                calibReader?.interrupt()
+            }
+        }
+    }
+
+    private fun videoLoop() {
+        val hdrBytes = ByteArray(Protocol.FRAME_HEADER_BYTES)
+        val hdrBuf = ByteBuffer.wrap(hdrBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+        while (running.get()) {
+            var sock: Socket? = null
+            try {
+                sock = Socket()
+                sock.tcpNoDelay = true
+                sock.receiveBufferSize = if (targetHost == Protocol.DEFAULT_HOST) 2 * 1024 * 1024 else 512 * 1024
+                sock.soTimeout = if (targetHost == Protocol.DEFAULT_HOST) 3000 else 2000
+                sock.connect(InetSocketAddress(targetHost, Protocol.VIDEO_PORT), 1000)
+                activeVideoSock = sock
+                videoConnected = true
+                onVideoReconnect()
+                onConnectionChanged(poseConnected, videoConnected)
+
+                val dis = DataInputStream(sock.getInputStream())
+                var bwStartNs = System.nanoTime()
+                var bwBytes = 0L
+                var prevRecvNs = 0L
+                var avgFrameMs = 16.67f
+
+                while (running.get()) {
+                    dis.readFully(hdrBytes)
+                    hdrBuf.position(0)
+                    val magic = hdrBuf.int
+                    if (magic != Protocol.VIDEO_MAGIC) {
+                        throw IOException("Desynced magic: 0x${magic.toString(16)}")
+                    }
+                    val frameId = hdrBuf.int
+                    val echoSeqId = hdrBuf.int
+                    val flags = hdrBuf.int
+                    val echoClientTsNs = hdrBuf.long
+                    val qw = hdrBuf.float
+                    val qx = hdrBuf.float
+                    val qy = hdrBuf.float
+                    val qz = hdrBuf.float
+                    val payloadLen = hdrBuf.int
+
+                    if (payloadLen <= 0 || payloadLen > 8 * 1024 * 1024) {
+                        throw IOException("Invalid payload length: $payloadLen")
+                    }
+
+                    val payload = ByteArray(payloadLen)
+                    dis.readFully(payload)
+                    val recvDoneNs = System.nanoTime()
+                    if (prevRecvNs > 0L) {
+                        val dtMs = ((recvDoneNs - prevRecvNs) / 1_000_000f).coerceIn(0.1f, 250f)
+                        avgFrameMs = avgFrameMs * 0.9f + dtMs * 0.1f
+                        jitterMs = jitterMs * 0.85f + abs(dtMs - avgFrameMs) * 0.15f
+                    }
+                    prevRecvNs = recvDoneNs
+
+                    bwBytes += (Protocol.FRAME_HEADER_BYTES + payloadLen).toLong()
+                    val dt = recvDoneNs - bwStartNs
+                    if (dt >= 1_000_000_000L) {
+                        streamMbps = (bwBytes * 8f) / (dt * 1e-3f)
+                        bwBytes = 0L
+                        bwStartNs = recvDoneNs
+                    }
+
+                    onVideoFrame(
+                        VideoFramePacket(
+                            frameId = frameId,
+                            echoSeqId = echoSeqId,
+                            flags = flags,
+                            echoClientTsNs = echoClientTsNs,
+                            poseQw = qw,
+                            poseQx = qx,
+                            poseQy = qy,
+                            poseQz = qz,
+                            payload = payload,
+                            recvDoneNs = recvDoneNs,
+                        ),
+                    )
+                }
+            } catch (_: Exception) {
+                videoConnected = false
+                streamMbps = 0f
+                onConnectionChanged(poseConnected, videoConnected)
+                try {
+                    Thread.sleep(400)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: IOException) {
+                }
+                if (activeVideoSock === sock) activeVideoSock = null
+            }
+        }
+    }
+
+    companion object {
+        fun discoverPcHost(context: Context, timeoutMs: Int = 2200): Pair<String, String>? {
+            val wifiMgr = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lock = try {
+                wifiMgr?.createMulticastLock("t8vr_discovery")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            } catch (_: Exception) {
+                null
+            }
+            var sock: DatagramSocket? = null
+            return try {
+                sock = try {
+                    DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        soTimeout = 350
+                        bind(InetSocketAddress(Protocol.DISCOVERY_PORT))
+                    }
+                } catch (_: Exception) {
+                    DatagramSocket().apply {
+                        broadcast = true
+                        soTimeout = 350
+                    }
+                }
+
+                val targets = linkedSetOf<InetAddress>()
+                try {
+                    targets.add(InetAddress.getByName("255.255.255.255"))
+                    val ifaces = NetworkInterface.getNetworkInterfaces()
+                    while (ifaces.hasMoreElements()) {
+                        val ni = ifaces.nextElement()
+                        if (!ni.isUp || ni.isLoopback) continue
+                        for (ia in ni.interfaceAddresses) {
+                            ia.broadcast?.let { targets.add(it) }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+
+                val probe = Protocol.DISCOVERY_PROBE.toByteArray(Charsets.UTF_8)
+                val rxBuf = ByteArray(256)
+                val rxPkt = DatagramPacket(rxBuf, rxBuf.size)
+                val deadline = System.currentTimeMillis() + timeoutMs
+                var lastSend = 0L
+
+                while (System.currentTimeMillis() < deadline) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastSend >= 450L) {
+                        lastSend = now
+                        for (dst in targets) {
+                            try {
+                                sock.send(DatagramPacket(probe, probe.size, dst, Protocol.DISCOVERY_PORT))
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                    try {
+                        rxPkt.length = rxBuf.size
+                        sock.receive(rxPkt)
+                        val msg = String(rxPkt.data, 0, rxPkt.length, Charsets.UTF_8).trim()
+                        if (msg.startsWith("${Protocol.DISCOVERY_PREFIX}|")) {
+                            val parts = msg.split('|')
+                            val ip = rxPkt.address?.hostAddress ?: continue
+                            val name = parts.getOrNull(3) ?: "PC"
+                            return ip to name
+                        }
+                    } catch (_: SocketTimeoutException) {
+                    }
+                }
+                null
+            } catch (_: Exception) {
+                null
+            } finally {
+                try {
+                    sock?.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    if (lock?.isHeld == true) lock.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "alwaysActivate": true,
+  "name": "t8vr",
+  "directory": "",
+  "resourceOnly": false,
+  "hmd_presence": [
+    "*.*"
+  ]
+}
