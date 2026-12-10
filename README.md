@@ -11,8 +11,8 @@ See:
 
 1. Plug your Galaxy A35 into the PC over USB (USB Debugging enabled; keep **Battery Protection -> Maximum** on so battery stops charging at 80–85%).
 2. Double-click the **`t-8-VR`** Desktop shortcut (or [t-8-VR.bat](t-8-VR.bat)) — opens the PC launcher with **Refresh Profile (`60Hz Cool` @ `24.0 Mbps` default or `120Hz Smooth` @ `30.0 Mbps`)**, auto-starts **USB Desktop Cinema**, and launches **t8-VR** on your phone with matching `use_60hz`.
-   - **JioDive Physical Clicker:** Short-press to **Left Click** where you look on your curved monitor (or **Play/Pause** in Media mode / **Trigger Click** in SteamVR); **hold `0.5s`** to **Recenter Yaw**.
-   - **Bluetooth / USB Gamepad on Phone:** `A`/`Enter`=Click, `B`=Right-Click, `X`=Double-Click, `Y`/`Start`=Recenter, `D-Pad Up/Down`=Scroll, `D-Pad Left/Right`=Seek `-10s/+10s`, `Select`/`Menu`=SteamVR System Menu / Esc.
+   - **JioDive Physical Clicker:** Short-press to **Left Click** where you look on your curved monitor (or **Play/Pause** in Media mode / **Trigger Click** in SteamVR / **Type hovered key** when `KEYBD` is open); **hold `0.5s`** to **Recenter Yaw**; **keep holding to `1.4s`** to toggle the in-VR **Gaze `KEYBD`**.
+   - **Bluetooth / USB Gamepad on Phone:** `A`/`R2`=Click, `B`/`L2`=Right-Click (or Backspace in `KEYBD`), `X`=Double-Click, `L1`/`Search`=Toggle `KEYBD`, `R1`=Windows Dictation (`Win+H`), `Y`/`Start`=Recenter, `D-Pad`/`Hat`/`Left Stick`=Scroll & Seek `-10s/+10s`, `Select`/`Menu`=SteamVR Menu / Esc.
 3. *(SteamVR DirectMode Driver — Live Validation Ready)* Install **Steam** and **SteamVR**, then run [Setup_SteamVR_Driver.bat](Setup_SteamVR_Driver.bat) or:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File e:\time-pass\t-8-VR\steamvr-driver\validate_live_steamvr.ps1
@@ -45,6 +45,11 @@ See:
      # Optional mild PC pre-encode sharpen A/B (phone CAS:MED default adds sharper text at 0 extra NVENC bits):
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --sharpen 0.45
      ```
+   - **Spectator Mirror & `.srt` Subtitles (`--mirror`, `--srt`):**
+     ```powershell
+     # Left-eye PC preview window (capture-excluded on Windows so Desktop mode won't mirror itself) + external .srt:
+     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --mirror --srt "D:\videos\movie.srt"
+     ```
    - **Untethered 5 GHz Wi-Fi Mode (`10.0 Mbps`):**
      ```powershell
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --wifi
@@ -61,14 +66,14 @@ See:
 
    Live PC Console Keys:
    - `1`: 3D Room | `2`: Virtual Curved Desktop | `3`: VR Media Player | `4`: SteamVR Bridge | `5`: MTP Timing Target
-   - `G`: Toggle Hands-Free Gaze Clicker | `S`: Toggle PC Pre-Sharpen (`0.0`/`0.45`) | `F`: Cycle stereo/projection format (`flat` / `sbs` / `ou` / `sbs_immersive` / `vr180` / `vr360` / `vr360_tb`)
+   - `G`: Toggle Hands-Free Gaze Clicker | `S`: Toggle PC Pre-Sharpen (`0.0`/`0.45`) | `P`: Toggle Spectator Mirror | `L`: Toggle `.srt` Subtitles | `F`: Cycle stereo/projection format (`flat` / `sbs` / `ou` / `sbs_immersive` / `vr180` / `vr360` / `vr360_tb`)
    - `[` / `]`: Adjust curved screen arc (`55°–155°`)
    - `Space`: Pause / Resume media | `,` / `.`: Seek `-10s` / `+10s`
    - `R`: Recenter Yaw | `H`: Toggle OpenTrack UDP `127.0.0.1:4242`
 
 4. Open the **t8-VR** app (`com.t8vr.client`) on your Galaxy A35 and slide it into your **JioDive** headset.
    - Starts in cool defaults automatically: **USB + 60 Hz OLED (`221 MHz` GPU) + 35% Dim + CAS:MED Sharpening + Thermal Governor AUTO + 20-min Break Reminder + ATW/Lens Warp + Auto-Hide HUD (5s after connecting)**.
-   - Streamlined bottom HUD (`5` buttons): **`DIM`** (`35%` / `15%` / `70%`), **`USB`/`WIFI`**, **`FIT`** (`IPD -/+`, `ZOOM -/+`, `60Hz COOL`/`120Hz SMOOTH`, `RESET`, `CAS:MED`/`HIGH`/`OFF`, `GOV:AUTO`/`OFF`, `BRK:20M`/`OFF`), **`CENTER`**, **`HIDE`**.
+   - Streamlined bottom HUD (`6` TalkBack-labeled buttons): **`DIM`** (`35%` / `15%` / `70%`), **`USB`/`WIFI`**, **`FIT`** (`IPD -/+`, `ZOOM -/+`, `60Hz COOL`/`120Hz SMOOTH`, `RESET`, `CAS:MED`/`HIGH`/`OFF`, `GOV:AUTO`/`OFF`, `BRK:20M`/`OFF`, `CB:OFF`/`PROT`/`DEUT`/`TRIT`), **`KEYBD`** (world-locked 650ms dwell QWERTY + `Win+H` dictation), **`CENTER`**, **`HIDE`**.
 
 ## Development & Verification
 

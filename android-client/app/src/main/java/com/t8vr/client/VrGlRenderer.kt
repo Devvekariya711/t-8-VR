@@ -4,7 +4,9 @@ import android.graphics.SurfaceTexture
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
 import android.opengl.Matrix
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -26,6 +28,7 @@ class VrGlRenderer(
     @Volatile var gridEnabled = false
     @Volatile var casStrength = 0.55f
     @Volatile var softDim = 1.0f
+    @Volatile var colorBlindMode = 0 // 0=OFF, 1=Protan, 2=Deutan, 3=Tritan
     @Volatile var videoWidthPx = 2340
     @Volatile var videoHeightPx = 1080
     @Volatile var screenIpdMm = 74.0f
@@ -40,6 +43,14 @@ class VrGlRenderer(
     @Volatile var renderFps = 0f
     @Volatile var echoLatencyMs = 0f
     @Volatile var drawSubmitMs = 0f
+
+    val keyboardOverlay = VrKeyboardOverlay()
+    var onKeyboardOutcome: ((VrKeyboardOverlay.KeyOutcome) -> Unit)? = null
+    private val kbAnchorPose = floatArrayOf(1f, 0f, 0f, 0f)
+    private val kbRelRot = FloatArray(9)
+    @Volatile private var kbAnchorPending = false
+    private var kbTexId = 0
+    private var kbUploadedVersion = -1
 
     private var surfaceTexture: SurfaceTexture? = null
     private var oesTexId = 0
@@ -60,8 +71,14 @@ class VrGlRenderer(
     private var uGridEnabledLoc = -1
     private var uCasStrengthLoc = -1
     private var uSoftDimLoc = -1
+    private var uCbModeLoc = -1
     private var uTexelStepLoc = -1
     private var uTexLoc = -1
+    private var uKbTexLoc = -1
+    private var uKbEnabledLoc = -1
+    private var uKbRelRotLoc = -1
+    private var uKbAimLoc = -1
+    private var uKbDwellLoc = -1
 
     private var viewW = 2340
     private var viewH = 1080
@@ -106,6 +123,17 @@ class VrGlRenderer(
         val st = SurfaceTexture(oesTexId)
         surfaceTexture = st
 
+        val kbIds = IntArray(1)
+        GLES30.glGenTextures(1, kbIds, 0)
+        kbTexId = kbIds[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, kbTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, keyboardOverlay.bitmap, 0)
+        kbUploadedVersion = keyboardOverlay.textureVersion
+
         program = buildProgram(VERT_SRC, FRAG_SRC)
         uStMatrixLoc = GLES30.glGetUniformLocation(program, "u_st_matrix")
         uEyeIndexLoc = GLES30.glGetUniformLocation(program, "u_eye_index")
@@ -122,10 +150,35 @@ class VrGlRenderer(
         uGridEnabledLoc = GLES30.glGetUniformLocation(program, "u_grid_enabled")
         uCasStrengthLoc = GLES30.glGetUniformLocation(program, "u_cas_strength")
         uSoftDimLoc = GLES30.glGetUniformLocation(program, "u_soft_dim")
+        uCbModeLoc = GLES30.glGetUniformLocation(program, "u_cb_mode")
         uTexelStepLoc = GLES30.glGetUniformLocation(program, "u_texel_step")
         uTexLoc = GLES30.glGetUniformLocation(program, "u_tex")
+        uKbTexLoc = GLES30.glGetUniformLocation(program, "u_kb_tex")
+        uKbEnabledLoc = GLES30.glGetUniformLocation(program, "u_kb_enabled")
+        uKbRelRotLoc = GLES30.glGetUniformLocation(program, "u_kb_rel_rot")
+        uKbAimLoc = GLES30.glGetUniformLocation(program, "u_kb_aim")
+        uKbDwellLoc = GLES30.glGetUniformLocation(program, "u_kb_dwell")
 
         onSurfaceReady(Surface(st))
+    }
+
+    fun openKeyboard() {
+        kbAnchorPending = true
+        keyboardOverlay.resetHover(SystemClock.uptimeMillis())
+        keyboardOverlay.visible = true
+    }
+
+    fun closeKeyboard() {
+        keyboardOverlay.visible = false
+        kbAnchorPending = false
+    }
+
+    fun triggerHoveredKey() {
+        if (!keyboardOverlay.visible) return
+        val outcome = keyboardOverlay.triggerHovered(SystemClock.uptimeMillis())
+        if (outcome != null) {
+            onKeyboardOutcome?.invoke(outcome)
+        }
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -174,9 +227,46 @@ class VrGlRenderer(
                 deltaRot,
             )
         } else {
+            if (keyboardOverlay.visible) {
+                imuTracker.getLatestPose(nowPose)
+            }
             deltaRot[0] = 1f; deltaRot[1] = 0f; deltaRot[2] = 0f
             deltaRot[3] = 0f; deltaRot[4] = 1f; deltaRot[5] = 0f
             deltaRot[6] = 0f; deltaRot[7] = 0f; deltaRot[8] = 1f
+        }
+
+        val kbVis = keyboardOverlay.visible
+        var kbAimU = 0.5f
+        var kbAimV = 0.5f
+        var kbDwellProg = 0f
+        if (kbVis) {
+            if (kbAnchorPending) {
+                kbAnchorPose[0] = nowPose[0]
+                kbAnchorPose[1] = nowPose[1]
+                kbAnchorPose[2] = nowPose[2]
+                kbAnchorPose[3] = nowPose[3]
+                kbAnchorPending = false
+            }
+            QuatMath.computeAtwDeltaMat3(
+                kbAnchorPose[0], kbAnchorPose[1], kbAnchorPose[2], kbAnchorPose[3],
+                nowPose[0], nowPose[1], nowPose[2], nowPose[3],
+                kbRelRot,
+            )
+            val nowMs = SystemClock.uptimeMillis()
+            val (au, av, onPanel) = keyboardOverlay.computeAimFromRelRot(kbRelRot)
+            kbAimU = au
+            kbAimV = av
+            val (prog, outcome) = keyboardOverlay.updateAim(au, av, onPanel, nowMs)
+            kbDwellProg = prog
+            if (outcome != null) {
+                onKeyboardOutcome?.invoke(outcome)
+            }
+            keyboardOverlay.redrawIfNeeded(nowMs)
+            if (keyboardOverlay.textureVersion != kbUploadedVersion) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, kbTexId)
+                GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, keyboardOverlay.bitmap)
+                kbUploadedVersion = keyboardOverlay.textureVersion
+            }
         }
 
         val drawT0 = System.nanoTime()
@@ -210,11 +300,21 @@ class VrGlRenderer(
         GLES30.glUniform1i(uGridEnabledLoc, if (gridEnabled) 1 else 0)
         GLES30.glUniform1f(uCasStrengthLoc, casStrength)
         GLES30.glUniform1f(uSoftDimLoc, softDim)
+        GLES30.glUniform1i(uCbModeLoc, colorBlindMode)
         GLES30.glUniform2f(
             uTexelStepLoc,
             1.0f / videoWidthPx.coerceAtLeast(320),
             1.0f / videoHeightPx.coerceAtLeast(240),
         )
+        GLES30.glUniform1i(uKbEnabledLoc, if (kbVis) 1 else 0)
+        if (kbVis) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, kbTexId)
+            GLES30.glUniform1i(uKbTexLoc, 1)
+            GLES30.glUniformMatrix3fv(uKbRelRotLoc, 1, false, kbRelRot, 0)
+            GLES30.glUniform2f(uKbAimLoc, kbAimU, kbAimV)
+            GLES30.glUniform1f(uKbDwellLoc, kbDwellProg)
+        }
 
         quadBuf.position(0)
         GLES30.glEnableVertexAttribArray(0)
@@ -298,10 +398,45 @@ uniform float u_ca_offset;
 uniform int u_grid_enabled;
 uniform float u_cas_strength;
 uniform float u_soft_dim;
+uniform int u_cb_mode;
 uniform vec2 u_texel_step;
+uniform sampler2D u_kb_tex;
+uniform int u_kb_enabled;
+uniform mat3 u_kb_rel_rot;
+uniform vec2 u_kb_aim;
+uniform float u_kb_dwell;
 
 in vec2 v_ndc;
 out vec4 frag_color;
+
+vec3 applyColorBlind(vec3 rgb, int mode) {
+    if (mode <= 0) {
+        return rgb;
+    }
+    vec3 lms = mat3(
+        17.8824,   3.45565, 0.0299566,
+        43.5161,  27.1554,  0.184309,
+         4.11935,  3.86714, 1.46709
+    ) * rgb;
+    vec3 sim = lms;
+    if (mode == 1) {
+        sim.x = 2.02344 * lms.y - 2.52581 * lms.z;
+    } else if (mode == 2) {
+        sim.y = 0.494207 * lms.x + 1.24827 * lms.z;
+    } else {
+        sim.z = -0.395913 * lms.x + 0.801109 * lms.y;
+    }
+    vec3 simRgb = mat3(
+         0.080944, -0.0102485, -0.000365294,
+        -0.130504,  0.0540193, -0.00412161,
+         0.116721, -0.113615,   0.693511
+    ) * sim;
+    vec3 err = rgb - simRgb;
+    vec3 shift = (mode <= 2)
+        ? vec3(0.0, 0.7 * err.x + err.y, 0.7 * err.x + err.z)
+        : vec3(err.x + 0.7 * err.z, err.y + 0.7 * err.z, 0.0);
+    return clamp(rgb + shift, 0.0, 1.0);
+}
 
 vec2 mapEyeUv(vec2 p_base, float dist_scale, float ch_scale) {
     vec2 p = p_base;
@@ -389,6 +524,41 @@ void main() {
         col = sampleEye(uv_c);
         if (uv_c.x >= 0.0 && uv_c.x <= 1.0 && uv_c.y >= 0.0 && uv_c.y <= 1.0) {
             col.rgb = clamp(col.rgb + casDetail(uv_c, col.rgb), 0.0, 1.0);
+        }
+    }
+
+    col.rgb = applyColorBlind(col.rgb, u_cb_mode);
+
+    // World-locked stereoscopic Gaze / Dwell Keyboard overlay
+    if (u_kb_enabled == 1) {
+        vec2 p_kb = p_base;
+        if (u_lens_warp_enabled == 1) {
+            p_kb *= dist_scale;
+        }
+        p_kb /= max(u_zoom, 0.25);
+        vec3 ray_now = normalize(vec3(p_kb.x * u_tan_view.x, p_kb.y * u_tan_view.y, -1.0));
+        vec3 kdir = u_kb_rel_rot * ray_now;
+        if (kdir.z < -0.05) {
+            vec2 hit_xy = kdir.xy / (-kdir.z);
+            vec2 kb_uv = vec2(
+                0.5 + (hit_xy.x / 0.62) * 0.5,
+                0.5 - ((hit_xy.y - (-0.06)) / 0.27) * 0.5
+            );
+            if (kb_uv.x >= 0.0 && kb_uv.x <= 1.0 && kb_uv.y >= 0.0 && kb_uv.y <= 1.0) {
+                vec4 kcol = texture(u_kb_tex, kb_uv);
+                col.rgb = mix(col.rgb, kcol.rgb, kcol.a);
+
+                vec2 d = (kb_uv - u_kb_aim) * vec2(2.327, 1.0);
+                float dist = length(d);
+                float dot_r = smoothstep(0.011, 0.006, dist);
+                col.rgb = mix(col.rgb, vec3(1.0), dot_r * 0.95);
+                if (u_kb_dwell > 0.01) {
+                    float ring = smoothstep(0.026, 0.021, dist) * smoothstep(0.014, 0.018, dist);
+                    float ang = atan(d.y, d.x) + 3.14159265;
+                    float fill = step(ang, u_kb_dwell * 6.2831853);
+                    col.rgb = mix(col.rgb, vec3(0.25, 0.95, 1.0), ring * fill * 0.95);
+                }
+            }
         }
     }
 

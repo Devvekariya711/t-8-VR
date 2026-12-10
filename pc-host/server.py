@@ -34,7 +34,11 @@ from protocol import (
     FLAG_KEYFRAME,
     INPUT_ACTION_BUTTON_STATE,
     INPUT_ACTION_CLICK,
+    INPUT_ACTION_DICTATE,
     INPUT_ACTION_DOUBLE_CLICK,
+    INPUT_ACTION_KB_ACTIVE,
+    INPUT_ACTION_KEY_UNICODE,
+    INPUT_ACTION_KEY_VK,
     INPUT_ACTION_MEDIA_SEEK,
     INPUT_ACTION_MENU,
     INPUT_ACTION_RECENTER,
@@ -53,6 +57,7 @@ from protocol import (
     VideoFrameHeader,
     quat_normalize,
 )
+from spectator_mirror import SpectatorMirror
 from steamvr_bridge import (
     SV_BTN_A,
     SV_BTN_GRIP,
@@ -62,6 +67,7 @@ from steamvr_bridge import (
     SteamVRBridge,
 )
 from stereo_renderer import StereoTestRenderer
+from subtitles import SrtSubtitleTrack, SubtitleOverlayRasterizer, find_adjacent_srt
 from wifi_discovery import WifiDiscoveryBeacon
 
 CALIB_PATH = Path(__file__).resolve().with_name("calib.json")
@@ -128,6 +134,10 @@ class ContentState:
     gaze_follow: bool = True
     pc_sharpen: float = 0.0
     thermal_fps_cap: int = 0
+    kb_active: bool = False
+    subs_enabled: bool = True
+    srt_path: str | None = None
+    mirror_enabled: bool = False
     sv_buttons: int = 0
     sv_button_until: float = 0.0
     sv_recenter_seq: int = 0
@@ -325,6 +335,17 @@ def handle_input_packet(
             content.thermal_fps_cap = pkt.flags if pkt.flags in (60, 120) else 0
             print(f"[thermal] phone governor -> scale={pkt.arg0:.2f} target_fps={pkt.flags} bat={pkt.arg1:.1f}C")
             return
+        if pkt.action == INPUT_ACTION_KB_ACTIVE:
+            content.kb_active = (pkt.flags & 1) != 0
+            if content.kb_active:
+                content.sv_buttons = 0
+            print(f"[keybd] in-VR gaze keyboard -> {'OPEN' if content.kb_active else 'CLOSED'}")
+            return
+        kb_open = content.kb_active
+        if pkt.action in (INPUT_ACTION_KEY_UNICODE, INPUT_ACTION_KEY_VK, INPUT_ACTION_DICTATE):
+            kb_open = True
+        else:
+            kb_open = False
         if pkt.action == INPUT_ACTION_MEDIA_SEEK:
             if mode == "media":
                 content.seek_delta_sec += pkt.arg0
@@ -343,6 +364,21 @@ def handle_input_packet(
                 content.sv_buttons = SV_BTN_SYSTEM
                 content.sv_button_until = time.perf_counter() + 0.12
             return
+
+    if pkt.action == INPUT_ACTION_KEY_UNICODE:
+        gaze.send_unicode_codepoint(int(pkt.flags))
+        return
+    if pkt.action == INPUT_ACTION_KEY_VK:
+        gaze.tap_virtual_key(int(pkt.flags))
+        return
+    if pkt.action == INPUT_ACTION_DICTATE:
+        gaze.trigger_dictation()
+        return
+
+    with content_lock:
+        suppress_mouse = content.kb_active
+    if suppress_mouse:
+        return
 
     # Desktop Cinema / general Windows actions (run outside content_lock)
     if pkt.action == INPUT_ACTION_CLICK:
@@ -529,8 +565,8 @@ def _keyboard_calib_loop(
         return
 
     print(
-        "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR [5]=MTP | [G]=Gaze [S]=PC Sharpen [F]=Format [[/]]=Arc | "
-        "[Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
+        "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR [5]=MTP | [G]=Gaze [S]=PC Sharpen [P]=Mirror [L]=Subs | "
+        "[F]=Format [[/]]=Arc [Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
     )
     while not stop_ev.is_set():
         if not msvcrt.kbhit():
@@ -544,7 +580,7 @@ def _keyboard_calib_loop(
         else:
             key = ch.decode("ascii", errors="ignore").lower()
 
-        if key in ("1", "2", "3", "4", "5", "g", "s", "f", "[", "]", " ", ",", ".", "h"):
+        if key in ("1", "2", "3", "4", "5", "g", "s", "p", "l", "f", "[", "]", " ", ",", ".", "h"):
             if key == "h":
                 on = opentrack.toggle()
                 print(f"[opentrack] UDP {opentrack.host}:{opentrack.port} -> {'ON' if on else 'OFF'}")
@@ -571,6 +607,12 @@ def _keyboard_calib_loop(
                 elif key == "s":
                     content.pc_sharpen = 0.0 if content.pc_sharpen > 0.05 else 0.45
                     print(f"[clarity] PC pre-encode sharpen -> {content.pc_sharpen:.2f} (compare with phone post-decode CAS)")
+                elif key == "p":
+                    content.mirror_enabled = not content.mirror_enabled
+                    print(f"[mirror] PC spectator window -> {'ON' if content.mirror_enabled else 'OFF'}")
+                elif key == "l":
+                    content.subs_enabled = not content.subs_enabled
+                    print(f"[subs] subtitles -> {'ON' if content.subs_enabled else 'OFF'}")
                 elif key == "f":
                     if content.mode == "desktop":
                         idx = DESKTOP_LAYOUTS.index(content.desktop_layout) if content.desktop_layout in DESKTOP_LAYOUTS else 0
@@ -613,7 +655,7 @@ def _keyboard_calib_loop(
                 calib.k2 = min(0.30, round(calib.k2 + 0.02, 3))
             elif key == "o":
                 calib.ca_offset = max(0.0, round(calib.ca_offset - 0.002, 4))
-            elif key == "p":
+            elif key == "i":
                 calib.ca_offset = min(0.04, round(calib.ca_offset + 0.002, 4))
             elif key == "z":
                 calib.cam_ipd_mm = max(20.0, round(calib.cam_ipd_mm - 2.0, 1))
@@ -698,6 +740,8 @@ def run_server(
     adaptive_bitrate: bool = True,
     gaze_enabled: bool = True,
     pc_sharpen: float = 0.0,
+    mirror_enabled: bool = False,
+    srt_path: str | None = None,
 ) -> None:
     if use_adb:
         setup_adb_reverse(POSE_PORT, VIDEO_PORT)
@@ -779,6 +823,8 @@ def run_server(
         synthetic_desktop=synthetic_desktop,
         gaze_enabled=gaze_enabled,
         pc_sharpen=max(0.0, min(1.0, float(pc_sharpen))),
+        srt_path=srt_path,
+        mirror_enabled=mirror_enabled,
     )
     gaze = GazeMouseController(enabled=gaze_enabled)
     steamvr = SteamVRBridge()
@@ -787,6 +833,24 @@ def run_server(
     if opentrack.enabled:
         print(f"[opentrack] streaming 3DoF Euler UDP to {opentrack.host}:{opentrack.port}")
     print(f"[mode] initial content mode: {content.mode}" + (f" ({media_input})" if media_input else ""))
+
+    def _on_mirror_closed() -> None:
+        with content_lock:
+            content.mirror_enabled = False
+
+    spectator_mirror = SpectatorMirror(width, height, on_closed=_on_mirror_closed)
+    if mirror_enabled:
+        if spectator_mirror.start():
+            excl = "capture-excluded" if spectator_mirror.capture_excluded else "visible"
+            print(f"[mirror] PC spectator window open ({spectator_mirror.frame_width}x{spectator_mirror.frame_height}, {excl})")
+
+    sub_track: SrtSubtitleTrack | None = None
+    sub_raster: SubtitleOverlayRasterizer | None = None
+    chosen_srt = Path(srt_path) if srt_path else (find_adjacent_srt(media_input) if media_input else None)
+    if chosen_srt is not None and chosen_srt.is_file():
+        sub_track = SrtSubtitleTrack.from_file(chosen_srt)
+        sub_raster = SubtitleOverlayRasterizer(1280, 180)
+        print(f"[subs] loaded {len(sub_track.cues)} cues from {chosen_srt}")
     pose_sock_holder: dict[str, socket.socket | None] = {"sock": None}
     client_lock = threading.Lock()
     client_holder: dict[str, socket.socket | None] = {"sock": None}
@@ -836,6 +900,11 @@ def run_server(
             t_e0 = time.perf_counter()
             payload, is_key = encoder.encode_buffers(slot.y_buf, slot.uv_buf, force_idr=need_idr)
             t_e1 = time.perf_counter()
+
+            with content_lock:
+                want_mirror_enc = content.mirror_enabled
+            if want_mirror_enc and spectator_mirror.is_open:
+                spectator_mirror.submit_nv12(slot.y_buf, slot.uv_buf, width, height)
 
             tx_ms = 0.0
             if payload:
@@ -950,6 +1019,10 @@ def run_server(
     last_desk_seq = -1
     last_media_seq = -1
     last_sv_seq = -1
+    last_sub_key = -1
+    desk_sub_paused = False
+    desk_sub_t_sec = 0.0
+    desk_sub_prev_wall = time.perf_counter()
     frame_id = 0
     t_start = time.perf_counter()
     next_deadline = t_start
@@ -994,6 +1067,9 @@ def run_server(
                 desk_layout = content.desktop_layout
                 gaze_on = content.gaze_enabled
                 gaze_follow = content.gaze_follow
+                kb_open = content.kb_active
+                subs_on = content.subs_enabled
+                want_mirror = content.mirror_enabled
                 renderer.pc_sharpen = content.pc_sharpen
                 renderer.screen_arc_deg = content.screen_arc_deg
                 renderer.screen_distance_m = content.screen_distance_m
@@ -1003,6 +1079,13 @@ def run_server(
                 content.seek_delta_sec = 0.0
                 cycle_layout = content.cycle_media_layout_req
                 content.cycle_media_layout_req = False
+
+            if want_mirror and not spectator_mirror.is_open:
+                if spectator_mirror.start():
+                    excl = "capture-excluded" if spectator_mirror.capture_excluded else "visible"
+                    print(f"[mirror] PC spectator window open ({spectator_mirror.frame_width}x{spectator_mirror.frame_height}, {excl})")
+            elif not want_mirror and spectator_mirror.is_open:
+                spectator_mirror.stop()
 
             gaze.enabled = gaze_on
             renderer.gaze_active = False
@@ -1036,10 +1119,10 @@ def run_server(
                     renderer.screen_distance_m,
                     renderer.src_aspect,
                     renderer.cinema_stereo,
-                    follow_cursor=gaze_follow,
+                    follow_cursor=gaze_follow and not kb_open,
                 )
                 renderer.gaze_uv = (hit.u, hit.v)
-                renderer.gaze_active = hit.hit and gaze_on
+                renderer.gaze_active = hit.hit and gaze_on and not kb_open
             elif cur_mode == "steamvr":
                 sv_frame = steamvr.read_latest_frame()
                 if sv_frame is None:
@@ -1094,6 +1177,32 @@ def run_server(
             else:
                 apply_projection_layout(renderer, "scene", "flat")
 
+            if sub_track is not None and sub_raster is not None and subs_on and cur_mode in ("media", "desktop"):
+                now_wall = time.perf_counter()
+                if cur_mode == "media" and media_player is not None:
+                    sub_pts = media_player.current_pts_sec
+                else:
+                    if toggle_pause:
+                        desk_sub_paused = not desk_sub_paused
+                    if abs(seek_delta) > 0.1:
+                        desk_sub_t_sec = max(0.0, desk_sub_t_sec + seek_delta)
+                    if not desk_sub_paused:
+                        desk_sub_t_sec += now_wall - desk_sub_prev_wall
+                    sub_pts = desk_sub_t_sec
+                desk_sub_prev_wall = now_wall
+                cue_key, cue_txt = sub_track.get_active(sub_pts)
+                if cue_key != last_sub_key:
+                    last_sub_key = cue_key
+                    if cue_txt:
+                        renderer.set_subtitle_rgba(sub_raster.width, sub_raster.height, sub_raster.rasterize(cue_txt))
+                    else:
+                        renderer.clear_subtitle()
+            else:
+                desk_sub_prev_wall = time.perf_counter()
+                if last_sub_key != 0:
+                    last_sub_key = 0
+                    renderer.clear_subtitle()
+
             t_r0 = time.perf_counter()
             renderer.render_nv12((qw, qx, qy, qz), t_r0 - t_start, slot.y_buf, slot.uv_buf)
             t_r1 = time.perf_counter()
@@ -1116,6 +1225,9 @@ def run_server(
             capturer.stop()
         if media_player is not None:
             media_player.close()
+        spectator_mirror.stop()
+        if sub_raster is not None:
+            sub_raster.close()
         steamvr.close()
         opentrack.close()
         for s in (pose_srv, video_srv):
@@ -1158,6 +1270,8 @@ def main() -> None:
     parser.add_argument("--wifi", action="store_true", help="Stream over 5 GHz Wi-Fi instead of USB (UDP auto-discovery)")
     parser.add_argument("--opentrack", action="store_true", help="Stream 3DoF head orientation over OpenTrack UDP")
     parser.add_argument("--no-gaze", action="store_true", help="Disable JioDive clicker / gaze mouse control")
+    parser.add_argument("--mirror", action="store_true", help="Open capture-excluded left-eye spectator window on PC monitor")
+    parser.add_argument("--srt", default=None, help="Optional .srt subtitle file (auto-detected in media mode)")
     parser.add_argument("--sharpen", type=float, default=0.0, help="Mild PC pre-encode sharpen 0.0-1.0 for A/B test vs phone CAS")
     parser.add_argument("--arc", type=float, default=105.0, help="Curved cinema screen horizontal arc in degrees (default: 105)")
     parser.add_argument("--distance", type=float, default=1.9, help="Virtual cinema viewing distance in meters (default: 1.9)")
@@ -1211,6 +1325,8 @@ def main() -> None:
         adaptive_bitrate=not args.no_adaptive,
         gaze_enabled=not args.no_gaze,
         pc_sharpen=args.sharpen,
+        mirror_enabled=args.mirror,
+        srt_path=args.srt,
     )
 
 

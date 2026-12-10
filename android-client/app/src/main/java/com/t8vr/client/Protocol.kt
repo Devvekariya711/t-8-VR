@@ -34,6 +34,10 @@ object Protocol {
     const val INPUT_ACTION_MEDIA_SEEK = 7
     const val INPUT_ACTION_BUTTON_STATE = 8
     const val INPUT_ACTION_THERMAL_HINT = 9
+    const val INPUT_ACTION_KEY_UNICODE = 10
+    const val INPUT_ACTION_KEY_VK = 11
+    const val INPUT_ACTION_DICTATE = 12
+    const val INPUT_ACTION_KB_ACTIVE = 13
 
     const val INPUT_BTN_TRIGGER = 1 shl 0
     const val INPUT_BTN_GRIP = 1 shl 1

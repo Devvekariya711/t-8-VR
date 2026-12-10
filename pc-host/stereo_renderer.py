@@ -107,6 +107,42 @@ void main() {
 }
 """
 
+SUB_VERT = """
+#version 330 core
+const vec2 POS[4] = vec2[](
+    vec2(-0.56, -0.74),
+    vec2( 0.56, -0.74),
+    vec2(-0.56, -0.46),
+    vec2( 0.56, -0.46)
+);
+const vec2 UVS[4] = vec2[](
+    vec2(0.0, 1.0),
+    vec2(1.0, 1.0),
+    vec2(0.0, 0.0),
+    vec2(1.0, 0.0)
+);
+uniform int u_eye_index;
+out vec2 v_uv;
+void main() {
+    float conv = (u_eye_index == 0) ? 0.012 : -0.012;
+    vec2 p = POS[gl_VertexID];
+    v_uv = UVS[gl_VertexID];
+    gl_Position = vec4(p.x + conv, p.y, 0.0, 1.0);
+}
+"""
+
+SUB_FRAG = """
+#version 330 core
+uniform sampler2D u_sub_tex;
+in vec2 v_uv;
+out vec4 frag_color;
+void main() {
+    vec4 sub = texture(u_sub_tex, v_uv);
+    if (sub.a < 0.01) discard;
+    frag_color = sub;
+}
+"""
+
 GRID_VERT = """
 #version 330 core
 const vec2 POS[3] = vec2[](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
@@ -199,11 +235,13 @@ void main() {
 """
 
 CINEMA_FRAG = "#version 330 core\n" + COMMON_SAMPLE_GLSL + """
+uniform sampler2D u_sub_tex;
 uniform int u_eye_index;
 uniform int u_stereo_mode;  // 0 = flat, 1 = sbs, 2 = ou
 uniform vec2 u_gaze_uv;
 uniform float u_gaze_active;
 uniform float u_sharpen;
+uniform int u_sub_active;
 in vec2 v_tex_uv;
 out vec4 frag_color;
 
@@ -232,6 +270,12 @@ void main() {
     float edge = min(min(v_tex_uv.x, 1.0 - v_tex_uv.x), min(v_tex_uv.y, 1.0 - v_tex_uv.y));
     float bezel = smoothstep(0.0, 0.004, edge);
     rgb = mix(vec3(0.06, 0.08, 0.12), rgb, bezel);
+
+    if (u_sub_active == 1 && v_tex_uv.x >= 0.08 && v_tex_uv.x <= 0.92 && v_tex_uv.y >= 0.77 && v_tex_uv.y <= 0.97) {
+        vec2 suv = vec2((v_tex_uv.x - 0.08) / 0.84, (v_tex_uv.y - 0.77) / 0.20);
+        vec4 sub = texture(u_sub_tex, suv);
+        rgb = mix(rgb, sub.rgb, sub.a);
+    }
 
     if (u_gaze_active > 0.5) {
         vec2 d = (v_tex_uv - u_gaze_uv) * vec2(1.777, 1.0);
@@ -446,6 +490,9 @@ class StereoTestRenderer:
         self.gaze_uv = (0.5, 0.5)
         self.gaze_active = False
         self.pc_sharpen = 0.0
+        self.sub_active = False
+        self._sub_tex_w = 0
+        self._sub_tex_h = 0
         self._media_is_yuv = False
         self._media_tex_w = 0
         self._media_tex_h = 0
@@ -475,6 +522,7 @@ class StereoTestRenderer:
         self.cinema_prog = self.ctx.program(vertex_shader=CINEMA_VERT, fragment_shader=CINEMA_FRAG)
         self.sphere_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=SPHERE_FRAG)
         self.mtp_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=MTP_FRAG)
+        self.sub_prog = self.ctx.program(vertex_shader=SUB_VERT, fragment_shader=SUB_FRAG)
 
         cube_vbo = self.ctx.buffer(_cube_mesh().tobytes())
         floor_vbo = self.ctx.buffer(_floor_mesh().tobytes())
@@ -487,12 +535,14 @@ class StereoTestRenderer:
         self.quad_grid_vao = self.ctx.vertex_array(self.grid_prog, [])
         self.quad_sphere_vao = self.ctx.vertex_array(self.sphere_prog, [])
         self.quad_mtp_vao = self.ctx.vertex_array(self.mtp_prog, [])
+        self.quad_sub_vao = self.ctx.vertex_array(self.sub_prog, [])
 
-        # Lazy-allocated external media/desktop GPU textures
+        # Lazy-allocated external media/desktop/subtitle GPU textures
         self.media_bgra_tex: moderngl.Texture | None = None
         self.media_y_tex: moderngl.Texture | None = None
         self.media_u_tex: moderngl.Texture | None = None
         self.media_v_tex: moderngl.Texture | None = None
+        self.sub_rgba_tex: moderngl.Texture | None = None
 
         # Static room landmarks + cardinal beacons for obvious orientation cues
         self.pillars = []
@@ -540,6 +590,12 @@ class StereoTestRenderer:
             self.cinema_prog["u_gaze_uv"].value = self.gaze_uv
             self.cinema_prog["u_gaze_active"].value = 1.0 if self.gaze_active else 0.0
             self.cinema_prog["u_sharpen"].value = float(max(0.0, min(1.0, self.pc_sharpen)))
+            if self.sub_active and self.sub_rgba_tex is not None:
+                self.sub_rgba_tex.use(location=4)
+                self.cinema_prog["u_sub_tex"].value = 4
+                self.cinema_prog["u_sub_active"].value = 1
+            else:
+                self.cinema_prog["u_sub_active"].value = 0
             self.ctx.disable(moderngl.CULL_FACE)
             self.panel_vao.render(moderngl.TRIANGLES)
             self.ctx.enable(moderngl.CULL_FACE)
@@ -655,6 +711,37 @@ class StereoTestRenderer:
             self.media_bgra_tex.use(location=0)
             prog["u_src_tex"].value = 0
 
+    def set_subtitle_rgba(self, width: int, height: int, rgba_bytes: bytes) -> None:
+        """Upload or update the transparent RGBA subtitle bitmap overlay."""
+        if not rgba_bytes:
+            self.sub_active = False
+            return
+        if self.sub_rgba_tex is None or self._sub_tex_w != width or self._sub_tex_h != height:
+            if self.sub_rgba_tex is not None:
+                self.sub_rgba_tex.release()
+            self.sub_rgba_tex = self.ctx.texture((width, height), 4)
+            self.sub_rgba_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            self.sub_rgba_tex.repeat_x = False
+            self.sub_rgba_tex.repeat_y = False
+            self._sub_tex_w = width
+            self._sub_tex_h = height
+        self.sub_rgba_tex.write(rgba_bytes)
+        self.sub_active = True
+
+    def clear_subtitle(self) -> None:
+        self.sub_active = False
+
+    def _draw_sub_for_eye(self, eye_index: int) -> None:
+        if not self.sub_active or self.sub_rgba_tex is None:
+            return
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
+        self.sub_rgba_tex.use(location=4)
+        self.sub_prog["u_sub_tex"].value = 4
+        self.sub_prog["u_eye_index"].value = eye_index
+        self.quad_sub_vao.render(moderngl.TRIANGLE_STRIP, vertices=4)
+        self.ctx.disable(moderngl.BLEND)
+
     def _draw_sphere_for_eye(
         self,
         head_rot_col_major: tuple[float, ...],
@@ -721,6 +808,7 @@ class StereoTestRenderer:
             for eye_idx in (0, 1):
                 self.ctx.viewport = (eye_idx * self.eye_w, 0, self.eye_w, self.height)
                 self._draw_sphere_for_eye(head_rot, eye_idx)
+                self._draw_sub_for_eye(eye_idx)
                 if self.show_grid:
                     self._draw_grid_for_eye(eye_idx)
         else:

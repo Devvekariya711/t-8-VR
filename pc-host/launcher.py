@@ -28,7 +28,7 @@ class LauncherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("t-8-VR Launcher")
-        self.root.geometry("500x365")
+        self.root.geometry("520x425")
         self.root.resizable(False, False)
         self.root.configure(bg="#0E141C")
 
@@ -40,9 +40,11 @@ class LauncherApp:
         self.profile_var = tk.StringVar(value="cool60")
         self.gaze_var = tk.BooleanVar(value=True)
         self.sharpen_var = tk.BooleanVar(value=False)
+        self.mirror_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Starting USB Desktop Cinema...")
         self.detail_var = tk.StringVar(value="Phone: checking USB...")
         self.media_path: str | None = None
+        self.srt_path: str | None = None
 
         self._build_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -119,7 +121,7 @@ class LauncherApp:
             ).pack(side="left", padx=3)
 
         # Link selector + options
-        lf = tk.Frame(self.root, bg=bg, padx=16, pady=8)
+        lf = tk.Frame(self.root, bg=bg, padx=16, pady=4)
         lf.pack(fill="x")
         tk.Label(lf, text="Connection:", font=("Segoe UI", 9, "bold"), bg=bg, fg=muted, width=10, anchor="w").pack(side="left")
         for label, val in (("USB (Fast & Cool)", "usb"), ("5 GHz Wi-Fi", "wifi")):
@@ -141,38 +143,34 @@ class LauncherApp:
                 font=("Segoe UI", 9),
             ).pack(side="left", padx=3)
 
-        tk.Checkbutton(
-            lf,
-            text="PC Sharpen",
-            variable=self.sharpen_var,
-            command=self.restart_stream,
-            bg=bg,
-            fg=fg,
-            selectcolor="#1C2938",
-            activebackground=bg,
-            activeforeground=fg,
-            font=("Segoe UI", 9),
-        ).pack(side="right", padx=(0, 6))
-
-        tk.Checkbutton(
-            lf,
-            text="Gaze Clicker",
-            variable=self.gaze_var,
-            command=self.restart_stream,
-            bg=bg,
-            fg=fg,
-            selectcolor="#1C2938",
-            activebackground=bg,
-            activeforeground=fg,
-            font=("Segoe UI", 9),
-        ).pack(side="right")
+        of = tk.Frame(self.root, bg=bg, padx=16, pady=4)
+        of.pack(fill="x")
+        tk.Label(of, text="Options:", font=("Segoe UI", 9, "bold"), bg=bg, fg=muted, width=10, anchor="w").pack(side="left")
+        for text, var in (
+            ("Gaze Clicker", self.gaze_var),
+            ("PC Sharpen", self.sharpen_var),
+            ("Spectator Mirror", self.mirror_var),
+        ):
+            tk.Checkbutton(
+                of,
+                text=text,
+                variable=var,
+                command=self.restart_stream,
+                bg=bg,
+                fg=fg,
+                selectcolor="#1C2938",
+                activebackground=bg,
+                activeforeground=fg,
+                font=("Segoe UI", 9),
+            ).pack(side="left", padx=(0, 12))
 
         # Utility buttons
         bf1 = tk.Frame(self.root, bg=bg, padx=16, pady=6)
         bf1.pack(fill="x")
-        self._btn(bf1, "Pick Video File...", self.pick_media_file, "#263648").pack(side="left", padx=(0, 6))
-        self._btn(bf1, "Open Phone App", self.launch_phone_app, "#263648").pack(side="left", padx=6)
-        self._btn(bf1, "Register SteamVR", self.install_steamvr_driver, "#263648").pack(side="left", padx=6)
+        self._btn(bf1, "Pick Video...", self.pick_media_file, "#263648").pack(side="left", padx=(0, 5))
+        self._btn(bf1, "Pick .srt...", self.pick_srt_file, "#263648").pack(side="left", padx=5)
+        self._btn(bf1, "Phone App", self.launch_phone_app, "#263648").pack(side="left", padx=5)
+        self._btn(bf1, "SteamVR Reg", self.install_steamvr_driver, "#263648").pack(side="left", padx=5)
 
         bf2 = tk.Frame(self.root, bg=bg, padx=16, pady=10)
         bf2.pack(fill="x")
@@ -218,6 +216,15 @@ class LauncherApp:
         if path:
             self.media_path = path
             self.mode_var.set("media")
+            self.restart_stream()
+
+    def pick_srt_file(self) -> None:
+        path = filedialog.askopenfilename(
+            title="Select .srt Subtitle File",
+            filetypes=[("SubRip Subtitles", "*.srt"), ("All Files", "*.*")],
+        )
+        if path:
+            self.srt_path = path
             self.restart_stream()
 
     def install_steamvr_driver(self) -> None:
@@ -269,6 +276,10 @@ class LauncherApp:
             cmd.append("--no-gaze")
         if self.sharpen_var.get():
             cmd.extend(["--sharpen", "0.45"])
+        if self.mirror_var.get():
+            cmd.append("--mirror")
+        if self.srt_path:
+            cmd.extend(["--srt", self.srt_path])
 
         if mode == "steamvr" and find_steamvr_runtime() is None:
             self.status_var.set("SteamVR mode active (waiting — install SteamVR in Steam)")

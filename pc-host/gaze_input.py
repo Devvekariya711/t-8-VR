@@ -26,7 +26,13 @@ MOUSEEVENTF_MOVE = 0x0001
 WHEEL_DELTA = 120
 
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+VK_BACK = 0x08
+VK_TAB = 0x09
+VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
+VK_H = 0x48
+VK_LWIN = 0x5B
 VK_MEDIA_PLAY_PAUSE = 0xB3
 
 
@@ -78,6 +84,8 @@ class InputBackend(Protocol):
     def double_click(self, x: int, y: int) -> None: ...
     def scroll(self, delta_ticks: float) -> None: ...
     def tap_vk(self, vk_code: int) -> None: ...
+    def send_unicode_text(self, text: str) -> None: ...
+    def tap_hotkey(self, *vk_codes: int) -> None: ...
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -179,6 +187,34 @@ class Win32SendInputBackend:
         arr[1].u.ki = _KEYBDINPUT(wt.WORD(vk_code), 0, KEYEVENTF_KEYUP, 0, 0)
         self.user32.SendInput(2, arr, ctypes.sizeof(_INPUT))
 
+    def send_unicode_text(self, text: str) -> None:
+        if self.user32 is None or not text:
+            return
+        raw_utf16 = text.encode("utf-16-le")
+        units = [int.from_bytes(raw_utf16[i : i + 2], "little") for i in range(0, len(raw_utf16), 2)]
+        arr = (_INPUT * (len(units) * 2))()
+        idx = 0
+        for code in units:
+            arr[idx].type = INPUT_KEYBOARD
+            arr[idx].u.ki = _KEYBDINPUT(0, wt.WORD(code), KEYEVENTF_UNICODE, 0, 0)
+            arr[idx + 1].type = INPUT_KEYBOARD
+            arr[idx + 1].u.ki = _KEYBDINPUT(0, wt.WORD(code), KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0)
+            idx += 2
+        self.user32.SendInput(len(units) * 2, arr, ctypes.sizeof(_INPUT))
+
+    def tap_hotkey(self, *vk_codes: int) -> None:
+        if self.user32 is None or not vk_codes:
+            return
+        n = len(vk_codes)
+        arr = (_INPUT * (n * 2))()
+        for i, vk in enumerate(vk_codes):
+            arr[i].type = INPUT_KEYBOARD
+            arr[i].u.ki = _KEYBDINPUT(wt.WORD(vk), 0, 0, 0, 0)
+        for j, vk in enumerate(reversed(vk_codes)):
+            arr[n + j].type = INPUT_KEYBOARD
+            arr[n + j].u.ki = _KEYBDINPUT(wt.WORD(vk), 0, KEYEVENTF_KEYUP, 0, 0)
+        self.user32.SendInput(n * 2, arr, ctypes.sizeof(_INPUT))
+
 
 class GazeMouseController:
     """Stabilized gaze cursor + hands-free JioDive clicker that yields whenever physical mouse moves."""
@@ -265,3 +301,19 @@ class GazeMouseController:
 
     def tap_escape(self) -> None:
         self.backend.tap_vk(VK_ESCAPE)
+
+    def send_unicode_codepoint(self, codepoint: int) -> bool:
+        if codepoint <= 0 or codepoint > 0x10FFFF or (0xD800 <= codepoint <= 0xDFFF):
+            return False
+        self.backend.send_unicode_text(chr(codepoint))
+        return True
+
+    def tap_virtual_key(self, vk_code: int) -> bool:
+        if vk_code <= 0 or vk_code > 0xFF:
+            return False
+        self.backend.tap_vk(vk_code)
+        return True
+
+    def trigger_dictation(self) -> None:
+        """Send Windows Win+H hotkey to toggle hands-free voice dictation."""
+        self.backend.tap_hotkey(VK_LWIN, VK_H)

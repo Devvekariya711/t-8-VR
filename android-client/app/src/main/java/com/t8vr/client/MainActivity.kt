@@ -18,6 +18,7 @@ import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -55,11 +56,13 @@ class MainActivity : Activity() {
     private lateinit var btnRefresh: Button
     private lateinit var btnBright: Button
     private lateinit var btnCalib: Button
+    private lateinit var btnKeybd: Button
     private lateinit var btnRecenter: Button
     private lateinit var btnHide: Button
     private lateinit var btnCas: Button
     private lateinit var btnGov: Button
     private lateinit var btnBreak: Button
+    private lateinit var btnColorBlind: Button
 
     private val thermalGovernor = ThermalGovernor()
     private var powerManager: PowerManager? = null
@@ -84,12 +87,19 @@ class MainActivity : Activity() {
         }
     }
     @Volatile private var longRecenterTriggered = false
+    @Volatile private var longKeybdTriggered = false
     private val longRecenterRunnable = Runnable {
         if (!coolIdle && ::imuTracker.isInitialized) {
             longRecenterTriggered = true
             imuTracker.recenterYaw()
             netClient.sendInputAction(Protocol.INPUT_ACTION_RECENTER)
-            showCalibToast("Recentered")
+            showCalibToast("Recentered (hold for KEYBD)")
+        }
+    }
+    private val longKeybdRunnable = Runnable {
+        if (!coolIdle && ::renderer.isInitialized) {
+            longKeybdTriggered = true
+            setKeyboardVisible(!renderer.keyboardOverlay.visible)
         }
     }
 
@@ -101,12 +111,18 @@ class MainActivity : Activity() {
     private var wifiMode = false
     private var wifiHost = ""
     private var casStrength = 0.55f
+    private var cbMode = 0  // 0=OFF, 1=Protan, 2=Deutan, 3=Tritan
+    private var initKbOpen = false
     private var thermalGovEnabled = true
     private var breakReminderEnabled = true
     private var autoHideHud = true
     private var coolIdle = false
     private var benchmarkMode = false
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var lastMotionScrollMs = 0L
+    private var prevHatX = 0f
+    private var prevLTrigDown = false
+    private var prevRTrigDown = false
 
     @Volatile private var isResumed = false
     private var hudTickCount = 0
@@ -143,6 +159,7 @@ class MainActivity : Activity() {
         wifiMode = initPrefs.getBoolean("wifi_mode", false)
         wifiHost = initPrefs.getString("wifi_host", "") ?: ""
         casStrength = initPrefs.getFloat("cas_strength", 0.55f).coerceIn(0f, 1f)
+        cbMode = initPrefs.getInt("cb_mode", 0).coerceIn(0, 3)
         thermalGovEnabled = initPrefs.getBoolean("thermal_gov_enabled", true)
         breakReminderEnabled = initPrefs.getBoolean("break_reminder", true)
         autoHideHud = !benchmarkMode
@@ -165,6 +182,9 @@ class MainActivity : Activity() {
                 videoConnected = vConn
                 uiHandler.post {
                     uiHandler.removeCallbacks(autoHideHudRunnable)
+                    if (pConn && ::renderer.isInitialized && renderer.keyboardOverlay.visible) {
+                        netClient.sendInputAction(Protocol.INPUT_ACTION_KB_ACTIVE, flags = 1)
+                    }
                     if (pConn && vConn && autoHideHud && hudVisible && !calibVisible) {
                         uiHandler.postDelayed(autoHideHudRunnable, 5000L)
                     }
@@ -193,6 +213,7 @@ class MainActivity : Activity() {
         val dm = resources.displayMetrics
         val landscapeDpi = max(dm.xdpi, dm.ydpi).coerceAtLeast(120f)
         renderer.pxPerMm = landscapeDpi / 25.4f
+        renderer.onKeyboardOutcome = { outcome -> dispatchKeyboardOutcome(outcome) }
         loadSavedCalibration()
         applyIntentOverrides()
 
@@ -200,17 +221,24 @@ class MainActivity : Activity() {
             setEGLContextClientVersion(3)
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
+            contentDescription = "VR viewport. Tap to click, hold 0.5 seconds to recenter, hold 1.4 seconds to toggle gaze keyboard."
             setOnTouchListener { _, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         longRecenterTriggered = false
+                        longKeybdTriggered = false
                         uiHandler.removeCallbacks(longRecenterRunnable)
+                        uiHandler.removeCallbacks(longKeybdRunnable)
                         uiHandler.postDelayed(longRecenterRunnable, 500L)
+                        uiHandler.postDelayed(longKeybdRunnable, 1400L)
                     }
                     MotionEvent.ACTION_UP -> {
                         uiHandler.removeCallbacks(longRecenterRunnable)
-                        if (!longRecenterTriggered) {
-                            if (poseConnected && videoConnected) {
+                        uiHandler.removeCallbacks(longKeybdRunnable)
+                        if (!longRecenterTriggered && !longKeybdTriggered) {
+                            if (renderer.keyboardOverlay.visible) {
+                                renderer.triggerHoveredKey()
+                            } else if (poseConnected && videoConnected) {
                                 netClient.sendInputAction(
                                     Protocol.INPUT_ACTION_CLICK,
                                     flags = Protocol.INPUT_BTN_TRIGGER or Protocol.INPUT_BTN_A,
@@ -222,6 +250,7 @@ class MainActivity : Activity() {
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         uiHandler.removeCallbacks(longRecenterRunnable)
+                        uiHandler.removeCallbacks(longKeybdRunnable)
                     }
                 }
                 true
@@ -237,6 +266,10 @@ class MainActivity : Activity() {
         setContentView(root)
         applyImmersiveInsets()
         refreshCalibText()
+        if (initKbOpen) {
+            setKeyboardVisible(true)
+        }
+        updateAccessibilityLabels()
 
         registerDisplayRotationListener()
         if (wifiMode && wifiHost.isBlank()) {
@@ -264,6 +297,12 @@ class MainActivity : Activity() {
         if (it.hasExtra("cas_strength")) {
             casStrength = it.getFloatExtra("cas_strength", casStrength).coerceIn(0f, 1f)
         }
+        if (it.hasExtra("cb_mode")) {
+            cbMode = it.getIntExtra("cb_mode", cbMode).coerceIn(0, 3)
+        }
+        if (it.hasExtra("kb_open")) {
+            initKbOpen = it.getBooleanExtra("kb_open", false)
+        }
         if (it.hasExtra("gov_enabled")) {
             thermalGovEnabled = it.getBooleanExtra("gov_enabled", thermalGovEnabled)
         }
@@ -275,6 +314,7 @@ class MainActivity : Activity() {
         }
         if (::renderer.isInitialized) {
             renderer.casStrength = casStrength
+            renderer.colorBlindMode = cbMode
         }
         thermalGovernor.enabled = thermalGovEnabled
         thermalGovernor.breakReminderEnabled = breakReminderEnabled
@@ -310,9 +350,11 @@ class MainActivity : Activity() {
         wifiMode = prefs.getBoolean("wifi_mode", false)
         wifiHost = prefs.getString("wifi_host", "") ?: ""
         casStrength = prefs.getFloat("cas_strength", 0.55f).coerceIn(0f, 1f)
+        cbMode = prefs.getInt("cb_mode", 0).coerceIn(0, 3)
         thermalGovEnabled = prefs.getBoolean("thermal_gov_enabled", true)
         breakReminderEnabled = prefs.getBoolean("break_reminder", true)
         renderer.casStrength = casStrength
+        renderer.colorBlindMode = cbMode
         thermalGovernor.enabled = thermalGovEnabled
         thermalGovernor.breakReminderEnabled = breakReminderEnabled
         autoHideHud = !benchmarkMode
@@ -333,6 +375,7 @@ class MainActivity : Activity() {
             .putBoolean("wifi_mode", wifiMode)
             .putString("wifi_host", wifiHost)
             .putFloat("cas_strength", casStrength)
+            .putInt("cb_mode", cbMode)
             .putBoolean("thermal_gov_enabled", thermalGovEnabled)
             .putBoolean("break_reminder", breakReminderEnabled)
             .putInt("dim_idx", dimIdx)
@@ -388,6 +431,7 @@ class MainActivity : Activity() {
             textSize = 10f
             setPadding(18, 6, 18, 6)
             visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         return FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -428,10 +472,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        row1.addView(makeToggleButton("IPD -") { adjustIpd(-0.5f) })
-        row1.addView(makeToggleButton("IPD +") { adjustIpd(+0.5f) })
-        row1.addView(makeToggleButton("ZOOM -") { adjustZoom(-0.02f) })
-        row1.addView(makeToggleButton("ZOOM +") { adjustZoom(+0.02f) })
+        row1.addView(makeToggleButton("IPD -", "Decrease screen IPD by 0.5 millimeters") { adjustIpd(-0.5f) })
+        row1.addView(makeToggleButton("IPD +", "Increase screen IPD by 0.5 millimeters") { adjustIpd(+0.5f) })
+        row1.addView(makeToggleButton("ZOOM -", "Decrease optical zoom") { adjustZoom(-0.02f) })
+        row1.addView(makeToggleButton("ZOOM +", "Increase optical zoom") { adjustZoom(+0.02f) })
         calibDrawer.addView(row1)
 
         val row2 = LinearLayout(this).apply {
@@ -447,19 +491,22 @@ class MainActivity : Activity() {
             applyEffectiveRefreshRate()
             btnRefresh.text = if (use60Hz) "60Hz COOL" else "120Hz SMOOTH"
             saveCalibration()
+            updateAccessibilityLabels()
             showCalibToast(
                 if (govForce60Hz && !use60Hz) "Thermal Gov holding 60Hz" else if (use60Hz) "60Hz Cool Mode" else "120Hz Smooth Mode",
             )
         }
         row2.addView(btnRefresh)
-        row2.addView(makeToggleButton("RESET") {
+        row2.addView(makeToggleButton("RESET", "Reset optical fit, thermal, CAS, and color-blind defaults") {
             renderer.screenIpdMm = 71.5f
             renderer.zoom = 0.87f
             renderer.k1 = 0.55f
             renderer.k2 = -0.04f
             renderer.caOffset = 0.012f
             casStrength = 0.55f
+            cbMode = 0
             renderer.casStrength = casStrength
+            renderer.colorBlindMode = 0
             thermalGovEnabled = true
             breakReminderEnabled = true
             thermalGovernor.enabled = true
@@ -477,8 +524,10 @@ class MainActivity : Activity() {
             btnCas.text = casLabel(casStrength)
             btnGov.text = "GOV:AUTO"
             btnBreak.text = "BRK:20M"
+            btnColorBlind.text = cbLabel(cbMode)
             saveCalibration()
             refreshCalibText()
+            updateAccessibilityLabels()
             showCalibToast("Reset to JioDive defaults")
         })
         calibDrawer.addView(row2)
@@ -496,6 +545,7 @@ class MainActivity : Activity() {
             renderer.casStrength = casStrength
             btnCas.text = casLabel(casStrength)
             saveCalibration()
+            updateAccessibilityLabels()
             showCalibToast("${casLabel(casStrength)} sharpen")
         }
         btnGov = makeToggleButton(if (thermalGovEnabled) "GOV:AUTO" else "GOV:OFF") {
@@ -513,6 +563,7 @@ class MainActivity : Activity() {
             }
             btnGov.text = if (thermalGovEnabled) "GOV:AUTO" else "GOV:OFF"
             saveCalibration()
+            updateAccessibilityLabels()
             showCalibToast(if (thermalGovEnabled) "Thermal Governor AUTO" else "Thermal Governor OFF")
         }
         btnBreak = makeToggleButton(if (breakReminderEnabled) "BRK:20M" else "BRK:OFF") {
@@ -520,11 +571,21 @@ class MainActivity : Activity() {
             thermalGovernor.breakReminderEnabled = breakReminderEnabled
             btnBreak.text = if (breakReminderEnabled) "BRK:20M" else "BRK:OFF"
             saveCalibration()
+            updateAccessibilityLabels()
             showCalibToast(if (breakReminderEnabled) "20m Break Reminder ON" else "Break Reminder OFF")
+        }
+        btnColorBlind = makeToggleButton(cbLabel(cbMode)) {
+            cbMode = (cbMode + 1) % 4
+            renderer.colorBlindMode = cbMode
+            btnColorBlind.text = cbLabel(cbMode)
+            saveCalibration()
+            updateAccessibilityLabels()
+            showCalibToast(cbToast(cbMode))
         }
         row3.addView(btnCas)
         row3.addView(btnGov)
         row3.addView(btnBreak)
+        row3.addView(btnColorBlind)
         calibDrawer.addView(row3)
 
         return FrameLayout.LayoutParams(
@@ -618,12 +679,14 @@ class MainActivity : Activity() {
         btnBright.visibility = vis
         btnLink.visibility = vis
         btnCalib.visibility = vis
+        btnKeybd.visibility = vis
         btnRecenter.visibility = vis
         if (!hudVisible) {
             calibVisible = false
             calibDrawer.visibility = View.GONE
         }
         btnHide.text = if (hudVisible) "HIDE" else "HUD"
+        updateAccessibilityLabels()
     }
 
     private fun buildHudOverlay(): View {
@@ -652,6 +715,7 @@ class MainActivity : Activity() {
             applyEffectiveBrightness()
             btnBright.text = dimLevelLabel(dimIdx)
             saveCalibration()
+            updateAccessibilityLabels()
         }
         btnLink = makeToggleButton(if (wifiMode) "WIFI" else "USB") {
             wifiMode = !wifiMode
@@ -668,6 +732,7 @@ class MainActivity : Activity() {
                 showCalibToast("USB Mode")
             }
             refreshCalibText()
+            updateAccessibilityLabels()
         }.apply {
             setOnLongClickListener {
                 showManualIpDialog()
@@ -679,6 +744,11 @@ class MainActivity : Activity() {
             calibDrawer.visibility = if (calibVisible) View.VISIBLE else View.GONE
             uiHandler.removeCallbacks(autoHideHudRunnable)
             refreshCalibText()
+            updateAccessibilityLabels()
+        }
+        btnKeybd = makeToggleButton("KEYBD") {
+            uiHandler.removeCallbacks(autoHideHudRunnable)
+            setKeyboardVisible(!renderer.keyboardOverlay.visible)
         }
         btnRecenter = makeToggleButton("CENTER") {
             imuTracker.recenterYaw()
@@ -689,7 +759,7 @@ class MainActivity : Activity() {
             setHudVisible(!hudVisible)
         }
 
-        listOf(btnBright, btnLink, btnCalib, btnRecenter, btnHide).forEach { hudPanel.addView(it) }
+        listOf(btnBright, btnLink, btnCalib, btnKeybd, btnRecenter, btnHide).forEach { hudPanel.addView(it) }
 
         return FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -702,9 +772,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun makeToggleButton(label: String, onClick: (View) -> Unit): Button {
+    private fun makeToggleButton(
+        label: String,
+        desc: String = label,
+        onClick: (View) -> Unit,
+    ): Button {
         return Button(this).apply {
             text = label
+            contentDescription = desc
             textSize = 9.5f
             isSingleLine = true
             setTextColor(Color.WHITE)
@@ -718,6 +793,81 @@ class MainActivity : Activity() {
             ).apply { leftMargin = 6 }
             setOnClickListener(onClick)
         }
+    }
+
+    private fun cbLabel(mode: Int): String = when (mode) {
+        1 -> "CB:PROT"
+        2 -> "CB:DEUT"
+        3 -> "CB:TRIT"
+        else -> "CB:OFF"
+    }
+
+    private fun cbToast(mode: Int): String = when (mode) {
+        1 -> "Color-Blind Filter: Protanopia"
+        2 -> "Color-Blind Filter: Deuteranopia"
+        3 -> "Color-Blind Filter: Tritanopia"
+        else -> "Color-Blind Filter: OFF"
+    }
+
+    private fun setKeyboardVisible(visible: Boolean) {
+        if (!::renderer.isInitialized) return
+        if (visible) {
+            calibVisible = false
+            if (::calibDrawer.isInitialized) calibDrawer.visibility = View.GONE
+            renderer.openKeyboard()
+            netClient.sendInputAction(Protocol.INPUT_ACTION_KB_ACTIVE, flags = 1)
+            showCalibToast("Gaze KEYBD ON (dwell 0.65s or tap button)")
+        } else {
+            renderer.closeKeyboard()
+            netClient.sendInputAction(Protocol.INPUT_ACTION_KB_ACTIVE, flags = 0)
+            showCalibToast("Gaze KEYBD OFF")
+        }
+        if (::btnKeybd.isInitialized) {
+            btnKeybd.text = if (visible) "KEYBD*" else "KEYBD"
+            btnKeybd.setBackgroundColor(if (visible) 0xAA196E94.toInt() else 0x66224466)
+        }
+        updateAccessibilityLabels()
+    }
+
+    private fun dispatchKeyboardOutcome(outcome: VrKeyboardOverlay.KeyOutcome) {
+        when (outcome) {
+            is VrKeyboardOverlay.KeyOutcome.Text -> {
+                var idx = 0
+                while (idx < outcome.text.length) {
+                    val cp = Character.codePointAt(outcome.text, idx)
+                    netClient.sendInputAction(Protocol.INPUT_ACTION_KEY_UNICODE, flags = cp)
+                    idx += Character.charCount(cp)
+                }
+            }
+            is VrKeyboardOverlay.KeyOutcome.VirtualKey -> {
+                netClient.sendInputAction(Protocol.INPUT_ACTION_KEY_VK, flags = outcome.vkCode)
+            }
+            VrKeyboardOverlay.KeyOutcome.Dictate -> {
+                netClient.sendInputAction(Protocol.INPUT_ACTION_DICTATE)
+                uiHandler.post { showCalibToast("Windows Dictation (Win+H)") }
+            }
+            VrKeyboardOverlay.KeyOutcome.Close -> {
+                uiHandler.post { setKeyboardVisible(false) }
+            }
+        }
+    }
+
+    private fun updateAccessibilityLabels() {
+        if (!::btnBright.isInitialized) return
+        val kbOn = ::renderer.isInitialized && renderer.keyboardOverlay.visible
+        hudText.contentDescription = "Live telemetry status bar"
+        calibValueText.contentDescription = "Current JioDive optical fit parameters"
+        btnBright.contentDescription = "Display brightness ${dimLevelLabel(dimIdx).removePrefix("DIM:")}. Tap to cycle 15, 35, or 70 percent."
+        btnLink.contentDescription = if (wifiMode) "Connection Wi-Fi. Tap to switch to USB, long press for manual IP." else "Connection USB. Tap to switch to Wi-Fi, long press for manual IP."
+        btnCalib.contentDescription = if (calibVisible) "Close optical fit and settings drawer." else "Open optical fit and settings drawer."
+        btnKeybd.contentDescription = if (kbOn) "In-VR gaze keyboard open. Tap to close." else "In-VR gaze keyboard closed. Tap to open."
+        btnRecenter.contentDescription = "Recenter head orientation yaw."
+        btnHide.contentDescription = if (hudVisible) "Hide bottom HUD bar." else "Show bottom HUD bar."
+        btnRefresh.contentDescription = if (use60Hz) "Refresh rate 60 hertz cool mode. Tap to switch to 120 hertz." else "Refresh rate 120 hertz smooth mode. Tap to switch to 60 hertz."
+        btnCas.contentDescription = "Post-decode sharpening ${casLabel(casStrength).removePrefix("CAS:")}. Tap to cycle."
+        btnGov.contentDescription = if (thermalGovEnabled) "Thermal governor automatic. Tap to turn off." else "Thermal governor off. Tap for automatic."
+        btnBreak.contentDescription = if (breakReminderEnabled) "20-minute eye break reminder enabled. Tap to turn off." else "Eye break reminder off. Tap to enable."
+        btnColorBlind.contentDescription = "Color blind correction filter ${cbLabel(cbMode).removePrefix("CB:")}. Tap to cycle Off, Protanopia, Deuteranopia, Tritanopia."
     }
 
     private fun configureWindowParams() {
@@ -929,29 +1079,97 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (coolIdle) return super.onGenericMotionEvent(event)
+        val src = event.source
+        if ((src and InputDevice.SOURCE_JOYSTICK) != 0 || (src and InputDevice.SOURCE_GAMEPAD) != 0) {
+            val nowMs = SystemClock.uptimeMillis()
+            val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+            val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+            val stickY = event.getAxisValue(MotionEvent.AXIS_Y)
+            val lTrig = event.getAxisValue(MotionEvent.AXIS_LTRIGGER) > 0.55f
+            val rTrig = event.getAxisValue(MotionEvent.AXIS_RTRIGGER) > 0.55f
+
+            if (rTrig && !prevRTrigDown) {
+                if (::renderer.isInitialized && renderer.keyboardOverlay.visible) {
+                    renderer.triggerHoveredKey()
+                } else {
+                    netClient.sendInputAction(Protocol.INPUT_ACTION_CLICK, flags = Protocol.INPUT_BTN_TRIGGER)
+                }
+            }
+            if (lTrig && !prevLTrigDown) {
+                netClient.sendInputAction(Protocol.INPUT_ACTION_RIGHT_CLICK, flags = Protocol.INPUT_BTN_GRIP)
+            }
+            prevRTrigDown = rTrig
+            prevLTrigDown = lTrig
+
+            if (abs(hatX) > 0.5f && abs(prevHatX) <= 0.5f) {
+                netClient.sendInputAction(
+                    Protocol.INPUT_ACTION_MEDIA_SEEK,
+                    arg0 = if (hatX < 0f) -10.0f else 10.0f,
+                )
+            }
+            prevHatX = hatX
+
+            val scrollAxis = when {
+                abs(hatY) > 0.5f -> -hatY
+                abs(stickY) > 0.35f -> -stickY
+                else -> 0f
+            }
+            if (scrollAxis != 0f && (nowMs - lastMotionScrollMs) >= 120L) {
+                lastMotionScrollMs = nowMs
+                netClient.sendInputAction(Protocol.INPUT_ACTION_SCROLL, arg0 = scrollAxis)
+            }
+            return true
+        }
+        return super.onGenericMotionEvent(event)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (coolIdle || calibVisible) return super.dispatchKeyEvent(event)
         val code = event.keyCode
+        val kbOpen = ::renderer.isInitialized && renderer.keyboardOverlay.visible
         if (event.action == KeyEvent.ACTION_DOWN) {
             when (code) {
                 KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                     if (event.repeatCount == 0) {
-                        netClient.sendInputAction(
-                            Protocol.INPUT_ACTION_CLICK,
-                            flags = Protocol.INPUT_BTN_TRIGGER or Protocol.INPUT_BTN_A,
-                        )
+                        if (kbOpen) {
+                            renderer.triggerHoveredKey()
+                        } else {
+                            netClient.sendInputAction(
+                                Protocol.INPUT_ACTION_CLICK,
+                                flags = Protocol.INPUT_BTN_TRIGGER or Protocol.INPUT_BTN_A,
+                            )
+                        }
                     }
                     return true
                 }
                 KeyEvent.KEYCODE_BUTTON_B -> {
                     if (event.repeatCount == 0) {
-                        netClient.sendInputAction(Protocol.INPUT_ACTION_RIGHT_CLICK, flags = Protocol.INPUT_BTN_GRIP)
+                        if (kbOpen) {
+                            netClient.sendInputAction(Protocol.INPUT_ACTION_KEY_VK, flags = VrKeyboardOverlay.VK_BACK)
+                        } else {
+                            netClient.sendInputAction(Protocol.INPUT_ACTION_RIGHT_CLICK, flags = Protocol.INPUT_BTN_GRIP)
+                        }
                     }
                     return true
                 }
                 KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                     if (event.repeatCount == 0) {
                         netClient.sendInputAction(Protocol.INPUT_ACTION_DOUBLE_CLICK)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_SEARCH -> {
+                    if (event.repeatCount == 0) {
+                        setKeyboardVisible(!kbOpen)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_R1 -> {
+                    if (event.repeatCount == 0) {
+                        netClient.sendInputAction(Protocol.INPUT_ACTION_DICTATE)
+                        showCalibToast("Windows Dictation (Win+H)")
                     }
                     return true
                 }

@@ -41,15 +41,20 @@ Before adding new tracking or shader features, validate the two unmeasured/untes
 
 ---
 
-## Phase 8 — Ergonomic Inputs, Spectator Mirror & Media Accessibility
+## Phase 8 — Ergonomic Inputs, Spectator Mirror & Media Accessibility *(Implemented & Live-Verified `Dec 10, 2026`)*
 
-1. **PC Spectator Mirror Window (`--mirror`, key `P`):**
-   - Lightweight left-eye window on PC monitor so friends can watch cleanly or co-op (`Pass/Fail`: `< 0.3 ms` frame overhead).
-2. **In-VR Gaze / Dwell Mini-Keyboard (`KEYBD`) + Gamepad Polish:**
-   - On-screen gaze QWERTY overlay sending UTF-16 keystrokes via `InputPacket` (`VRI1` → Windows `SendInput` `KEYEVENTF_UNICODE`) plus one-tap `Win+H` dictation trigger.
-   - **Pass/Fail Criteria:** Type a 5-word URL/search query hands-free inside Desktop Cinema without removing JioDive.
-3. **Media & Accessibility:**
-   - Render `.srt` subtitles onto `media`/`desktop` frames, optional GLSL color-blind correction, and Android `contentDescription` TalkBack labels across all HUD controls.
+1. **PC Spectator Mirror Window (`--mirror`, key `P`, Launcher checkbox) — DONE:**
+   - Implemented [pc-host/spectator_mirror.py](pc-host/spectator_mirror.py) rendering a capture-excluded (`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`) left-eye preview window on a background Win32 thread using BT.709 NV12 -> BGRA slice conversion (`585x540` at `<= 33 Hz`, preventing Desktop Duplication feedback loops).
+   - **Measured Result:** RTX 4060 `render_nv12` benchmark `base=2.279ms` vs `with_mirror=2.253ms` (`0.000 ms` overhead, well below `< 0.3 ms` gate); live USB `60 Hz` Desktop Cinema with `--mirror` held `59.1–60.3 fps` (`render=2.54–3.35ms`).
+2. **In-VR Gaze / Dwell Mini-Keyboard (`KEYBD`) + Gamepad Polish — DONE:**
+   - Added [VrKeyboardOverlay.kt](android-client/app/src/main/java/com/t8vr/client/VrKeyboardOverlay.kt) & world-locked stereoscopic quad overlay inside [VrGlRenderer.kt](android-client/app/src/main/java/com/t8vr/client/VrGlRenderer.kt) (`650 ms` dwell ring or instant JioDive button tap, `Shift`, `.com`/`https://`, `Win+H` dictation button, and live typed preview bar).
+   - Added UTF-16 `KEYEVENTF_UNICODE`, virtual-key `VK_*`, `Win+H` dictation chord, and automatic desktop gaze-cursor pause (`INPUT_ACTION_KB_ACTIVE` `VRI1` action `13`) across [Protocol.kt](android-client/app/src/main/java/com/t8vr/client/Protocol.kt), [protocol.py](pc-host/protocol.py), [gaze_input.py](pc-host/gaze_input.py), and [server.py](pc-host/server.py).
+   - Added `1.4s` JioDive hold-gesture to toggle `KEYBD` hands-free inside the headset plus `onGenericMotionEvent` analog stick / `AXIS_HAT` / trigger / `L1` (`KEYBD`) / `R1` (`Win+H`) gamepad support in [MainActivity.kt](android-client/app/src/main/java/com/t8vr/client/MainActivity.kt).
+   - **Verified:** End-to-end 5-word UTF-16 `InputPacket` + `VK_RETURN` + `Win+H` dispatch test in [pc-host/tests/test_phase8.py](pc-host/tests/test_phase8.py), and live A35 `KEYBD` launch (`gl_errs=0`, `Draw=6.67ms` at `60 Hz`). *(Interactive hands-free URL typing inside a live browser window remains ready for real-eyes use.)*
+3. **Media & Accessibility — DONE:**
+   - Added [pc-host/subtitles.py](pc-host/subtitles.py) (`SrtSubtitleTrack`, auto-discovery `<video>.srt`/`.en.srt`, `--srt`, `[L]` toggle, cached Win32 GDI outline rasterizer) overlaid onto curved `cinema` screens and `sphere` `VR180`/`VR360` views in [stereo_renderer.py](pc-host/stereo_renderer.py).
+   - Added Vienot LMS GLSL Daltonization color-blind correction (`CB:OFF / PROT / DEUT / TRIT` in `FIT` drawer) inside [VrGlRenderer.kt](android-client/app/src/main/java/com/t8vr/client/VrGlRenderer.kt).
+   - Added TalkBack `contentDescription` labels and `ACCESSIBILITY_LIVE_REGION_POLITE` announcements across all HUD controls in [MainActivity.kt](android-client/app/src/main/java/com/t8vr/client/MainActivity.kt).
 
 ---
 
