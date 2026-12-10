@@ -40,6 +40,7 @@ from protocol import (
     INPUT_ACTION_RECENTER,
     INPUT_ACTION_RIGHT_CLICK,
     INPUT_ACTION_SCROLL,
+    INPUT_ACTION_THERMAL_HINT,
     INPUT_MAGIC,
     INPUT_STRUCT,
     POSE_MAGIC,
@@ -125,6 +126,8 @@ class ContentState:
     cycle_media_layout_req: bool = False
     gaze_enabled: bool = True
     gaze_follow: bool = True
+    pc_sharpen: float = 0.0
+    thermal_fps_cap: int = 0
     sv_buttons: int = 0
     sv_button_until: float = 0.0
     sv_recenter_seq: int = 0
@@ -317,6 +320,10 @@ def handle_input_packet(
         if pkt.action == INPUT_ACTION_BUTTON_STATE:
             content.sv_buttons = pkt.flags & 0x0F
             content.sv_button_until = 0.0
+            return
+        if pkt.action == INPUT_ACTION_THERMAL_HINT:
+            content.thermal_fps_cap = pkt.flags if pkt.flags in (60, 120) else 0
+            print(f"[thermal] phone governor -> scale={pkt.arg0:.2f} target_fps={pkt.flags} bat={pkt.arg1:.1f}C")
             return
         if pkt.action == INPUT_ACTION_MEDIA_SEEK:
             if mode == "media":
@@ -522,7 +529,7 @@ def _keyboard_calib_loop(
         return
 
     print(
-        "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR [5]=MTP | [G]=Gaze [F]=Format [[/]]=Arc | "
+        "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR [5]=MTP | [G]=Gaze [S]=PC Sharpen [F]=Format [[/]]=Arc | "
         "[Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
     )
     while not stop_ev.is_set():
@@ -537,7 +544,7 @@ def _keyboard_calib_loop(
         else:
             key = ch.decode("ascii", errors="ignore").lower()
 
-        if key in ("1", "2", "3", "4", "5", "g", "f", "[", "]", " ", ",", ".", "h"):
+        if key in ("1", "2", "3", "4", "5", "g", "s", "f", "[", "]", " ", ",", ".", "h"):
             if key == "h":
                 on = opentrack.toggle()
                 print(f"[opentrack] UDP {opentrack.host}:{opentrack.port} -> {'ON' if on else 'OFF'}")
@@ -561,6 +568,9 @@ def _keyboard_calib_loop(
                 elif key == "g":
                     content.gaze_enabled = not content.gaze_enabled
                     print(f"[gaze] hands-free gaze clicker -> {'ON' if content.gaze_enabled else 'OFF'}")
+                elif key == "s":
+                    content.pc_sharpen = 0.0 if content.pc_sharpen > 0.05 else 0.45
+                    print(f"[clarity] PC pre-encode sharpen -> {content.pc_sharpen:.2f} (compare with phone post-decode CAS)")
                 elif key == "f":
                     if content.mode == "desktop":
                         idx = DESKTOP_LAYOUTS.index(content.desktop_layout) if content.desktop_layout in DESKTOP_LAYOUTS else 0
@@ -687,6 +697,7 @@ def run_server(
     opentrack_port: int = 4242,
     adaptive_bitrate: bool = True,
     gaze_enabled: bool = True,
+    pc_sharpen: float = 0.0,
 ) -> None:
     if use_adb:
         setup_adb_reverse(POSE_PORT, VIDEO_PORT)
@@ -767,6 +778,7 @@ def run_server(
         capture_max_width=capture_max_width,
         synthetic_desktop=synthetic_desktop,
         gaze_enabled=gaze_enabled,
+        pc_sharpen=max(0.0, min(1.0, float(pc_sharpen))),
     )
     gaze = GazeMouseController(enabled=gaze_enabled)
     steamvr = SteamVRBridge()
@@ -944,6 +956,11 @@ def run_server(
 
     try:
         while not stop_ev.is_set():
+            with content_lock:
+                cap_fps = content.thermal_fps_cap
+            effective_fps = fps if cap_fps <= 0 else min(fps, cap_fps)
+            frame_period = 1.0 / float(max(30, effective_fps))
+
             now = time.perf_counter()
             if now < next_deadline:
                 sleep_s = next_deadline - now
@@ -977,6 +994,7 @@ def run_server(
                 desk_layout = content.desktop_layout
                 gaze_on = content.gaze_enabled
                 gaze_follow = content.gaze_follow
+                renderer.pc_sharpen = content.pc_sharpen
                 renderer.screen_arc_deg = content.screen_arc_deg
                 renderer.screen_distance_m = content.screen_distance_m
                 toggle_pause = content.toggle_pause_req
@@ -1140,6 +1158,7 @@ def main() -> None:
     parser.add_argument("--wifi", action="store_true", help="Stream over 5 GHz Wi-Fi instead of USB (UDP auto-discovery)")
     parser.add_argument("--opentrack", action="store_true", help="Stream 3DoF head orientation over OpenTrack UDP")
     parser.add_argument("--no-gaze", action="store_true", help="Disable JioDive clicker / gaze mouse control")
+    parser.add_argument("--sharpen", type=float, default=0.0, help="Mild PC pre-encode sharpen 0.0-1.0 for A/B test vs phone CAS")
     parser.add_argument("--arc", type=float, default=105.0, help="Curved cinema screen horizontal arc in degrees (default: 105)")
     parser.add_argument("--distance", type=float, default=1.9, help="Virtual cinema viewing distance in meters (default: 1.9)")
     parser.add_argument("--fps", type=int, default=60, help="Target stream FPS (default: 60)")
@@ -1191,6 +1210,7 @@ def main() -> None:
         opentrack_port=args.opentrack_port,
         adaptive_bitrate=not args.no_adaptive,
         gaze_enabled=not args.no_gaze,
+        pc_sharpen=args.sharpen,
     )
 
 

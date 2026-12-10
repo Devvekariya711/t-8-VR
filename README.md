@@ -38,9 +38,12 @@ See:
      ```powershell
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py "D:\videos\demo_180_sbs.mp4"
      ```
-   - **240 fps Slow-Motion MTP Camera Target (`--mode mtp`):**
+   - **240 fps Slow-Motion MTP & PC Pre-Sharpen A/B (`--sharpen`, Windows 150%+ DPI recommended for crisp small desktop text):**
      ```powershell
+     # 240 fps camera timing target (Mode 5 / --mode mtp):
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --mode mtp --fps 60
+     # Optional mild PC pre-encode sharpen A/B (phone CAS:MED default adds sharper text at 0 extra NVENC bits):
+     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --sharpen 0.45
      ```
    - **Untethered 5 GHz Wi-Fi Mode (`10.0 Mbps`):**
      ```powershell
@@ -58,14 +61,14 @@ See:
 
    Live PC Console Keys:
    - `1`: 3D Room | `2`: Virtual Curved Desktop | `3`: VR Media Player | `4`: SteamVR Bridge | `5`: MTP Timing Target
-   - `G`: Toggle Hands-Free Gaze Clicker | `F`: Cycle stereo/projection format (`flat` / `sbs` / `ou` / `sbs_immersive` / `vr180` / `vr360` / `vr360_tb`)
+   - `G`: Toggle Hands-Free Gaze Clicker | `S`: Toggle PC Pre-Sharpen (`0.0`/`0.45`) | `F`: Cycle stereo/projection format (`flat` / `sbs` / `ou` / `sbs_immersive` / `vr180` / `vr360` / `vr360_tb`)
    - `[` / `]`: Adjust curved screen arc (`55°–155°`)
    - `Space`: Pause / Resume media | `,` / `.`: Seek `-10s` / `+10s`
    - `R`: Recenter Yaw | `H`: Toggle OpenTrack UDP `127.0.0.1:4242`
 
 4. Open the **t8-VR** app (`com.t8vr.client`) on your Galaxy A35 and slide it into your **JioDive** headset.
-   - Starts in cool defaults automatically: **USB + 60 Hz OLED (`221 MHz` GPU) + 35% Dim + ATW/Lens Warp + Auto-Hide HUD (5s after connecting)**.
-   - Streamlined bottom HUD (`5` buttons): **`DIM`** (`35%` / `15%` / `70%`), **`USB`/`WIFI`**, **`FIT`** (`IPD -/+`, `ZOOM -/+`, `60Hz COOL`/`120Hz SMOOTH`, `RESET`), **`CENTER`**, **`HIDE`**.
+   - Starts in cool defaults automatically: **USB + 60 Hz OLED (`221 MHz` GPU) + 35% Dim + CAS:MED Sharpening + Thermal Governor AUTO + 20-min Break Reminder + ATW/Lens Warp + Auto-Hide HUD (5s after connecting)**.
+   - Streamlined bottom HUD (`5` buttons): **`DIM`** (`35%` / `15%` / `70%`), **`USB`/`WIFI`**, **`FIT`** (`IPD -/+`, `ZOOM -/+`, `60Hz COOL`/`120Hz SMOOTH`, `RESET`, `CAS:MED`/`HIGH`/`OFF`, `GOV:AUTO`/`OFF`, `BRK:20M`/`OFF`), **`CENTER`**, **`HIDE`**.
 
 ## Development & Verification
 

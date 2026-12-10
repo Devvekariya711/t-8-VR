@@ -203,6 +203,7 @@ uniform int u_eye_index;
 uniform int u_stereo_mode;  // 0 = flat, 1 = sbs, 2 = ou
 uniform vec2 u_gaze_uv;
 uniform float u_gaze_active;
+uniform float u_sharpen;
 in vec2 v_tex_uv;
 out vec4 frag_color;
 
@@ -214,6 +215,19 @@ void main() {
         uv.y = (float(u_eye_index) + uv.y) * 0.5;
     }
     vec3 rgb = sample_media_rgb(uv);
+    if (u_sharpen > 0.01) {
+        vec2 ts = (u_tex_mode == 1) ? vec2(textureSize(u_y_tex, 0)) : vec2(textureSize(u_src_tex, 0));
+        vec2 step_uv = 1.0 / max(ts, vec2(320.0, 180.0));
+        vec3 n = sample_media_rgb(uv + vec2(0.0, step_uv.y));
+        vec3 s = sample_media_rgb(uv - vec2(0.0, step_uv.y));
+        vec3 e = sample_media_rgb(uv + vec2(step_uv.x, 0.0));
+        vec3 w = sample_media_rgb(uv - vec2(step_uv.x, 0.0));
+        vec3 mn = min(rgb, min(min(n, s), min(e, w)));
+        vec3 mx = max(rgb, max(max(n, s), max(e, w)));
+        vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);
+        float wt = -u_sharpen * 0.14 * sqrt((amp.r + amp.g * 2.0 + amp.b) * 0.25);
+        rgb = clamp((rgb + wt * (n + s + e + w)) / (1.0 + 4.0 * wt), 0.0, 1.0);
+    }
     // Crisp 1% bezel edge vignette cleanly frames curved desktop/movie edge against dark room
     float edge = min(min(v_tex_uv.x, 1.0 - v_tex_uv.x), min(v_tex_uv.y, 1.0 - v_tex_uv.y));
     float bezel = smoothstep(0.0, 0.004, edge);
@@ -431,6 +445,7 @@ class StereoTestRenderer:
         self.src_aspect = 16.0 / 9.0
         self.gaze_uv = (0.5, 0.5)
         self.gaze_active = False
+        self.pc_sharpen = 0.0
         self._media_is_yuv = False
         self._media_tex_w = 0
         self._media_tex_h = 0
@@ -524,6 +539,7 @@ class StereoTestRenderer:
             self.cinema_prog["u_center_y"].value = 1.65
             self.cinema_prog["u_gaze_uv"].value = self.gaze_uv
             self.cinema_prog["u_gaze_active"].value = 1.0 if self.gaze_active else 0.0
+            self.cinema_prog["u_sharpen"].value = float(max(0.0, min(1.0, self.pc_sharpen)))
             self.ctx.disable(moderngl.CULL_FACE)
             self.panel_vao.render(moderngl.TRIANGLES)
             self.ctx.enable(moderngl.CULL_FACE)

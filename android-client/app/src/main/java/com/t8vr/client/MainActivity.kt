@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.text.InputType
 import android.util.Log
 import android.view.Gravity
@@ -55,6 +57,23 @@ class MainActivity : Activity() {
     private lateinit var btnCalib: Button
     private lateinit var btnRecenter: Button
     private lateinit var btnHide: Button
+    private lateinit var btnCas: Button
+    private lateinit var btnGov: Button
+    private lateinit var btnBreak: Button
+
+    private val thermalGovernor = ThermalGovernor()
+    private var powerManager: PowerManager? = null
+    private var cachedHeadroom = -1f
+    private var lastHeadroomMs = -20_000L
+    private var govStage = ThermalGovernor.STAGE_COOL
+    private var govForce60Hz = false
+    private var govMinPanel = 0.15f
+    private var forcedGovStage = -1
+    private var lastSentThermalStage = ThermalGovernor.STAGE_COOL
+    private var lastSentThermalFps = 0
+    private var nativeSurfaceW = 0
+    private var nativeSurfaceH = 0
+    private var appliedScale = 1.0f
 
     private val hideToastRunnable = Runnable {
         if (::toastText.isInitialized) toastText.visibility = View.GONE
@@ -81,6 +100,9 @@ class MainActivity : Activity() {
     private var use60Hz = true
     private var wifiMode = false
     private var wifiHost = ""
+    private var casStrength = 0.55f
+    private var thermalGovEnabled = true
+    private var breakReminderEnabled = true
     private var autoHideHud = true
     private var coolIdle = false
     private var benchmarkMode = false
@@ -114,16 +136,20 @@ class MainActivity : Activity() {
             return
         }
 
+        powerManager = getSystemService(POWER_SERVICE) as PowerManager
         val initPrefs = getSharedPreferences("t8vr_calib", MODE_PRIVATE)
         benchmarkMode = intent.getBooleanExtra("benchmark", false)
         use60Hz = initPrefs.getBoolean("use_60hz", true)
         wifiMode = initPrefs.getBoolean("wifi_mode", false)
         wifiHost = initPrefs.getString("wifi_host", "") ?: ""
+        casStrength = initPrefs.getFloat("cas_strength", 0.55f).coerceIn(0f, 1f)
+        thermalGovEnabled = initPrefs.getBoolean("thermal_gov_enabled", true)
+        breakReminderEnabled = initPrefs.getBoolean("break_reminder", true)
         autoHideHud = !benchmarkMode
         dimIdx = initPrefs.getInt("dim_idx", 0).coerceIn(0, 2)
         applyIntentOverrides()
         configureWindowParams()
-        applyBrightness(dimLevelValue(dimIdx))
+        applyEffectiveBrightness()
 
         val sensorManager = getSystemService(SENSOR_SERVICE) as SensorManager
         imuTracker = ImuTracker(sensorManager) { seq, tsNs, qw, qx, qy, qz ->
@@ -152,6 +178,8 @@ class MainActivity : Activity() {
             decoder?.stop()
             val dec = VideoDecoder(surface, metaRing) { w, h ->
                 if (w > 0 && h > 0) {
+                    renderer.videoWidthPx = w
+                    renderer.videoHeightPx = h
                     renderer.renderAspect = (w * 0.5f) / h.toFloat()
                 }
             }
@@ -233,6 +261,23 @@ class MainActivity : Activity() {
         if (it.hasExtra("auto_hide_hud")) {
             autoHideHud = it.getBooleanExtra("auto_hide_hud", autoHideHud)
         }
+        if (it.hasExtra("cas_strength")) {
+            casStrength = it.getFloatExtra("cas_strength", casStrength).coerceIn(0f, 1f)
+        }
+        if (it.hasExtra("gov_enabled")) {
+            thermalGovEnabled = it.getBooleanExtra("gov_enabled", thermalGovEnabled)
+        }
+        if (it.hasExtra("gov_stage")) {
+            forcedGovStage = it.getIntExtra("gov_stage", -1)
+        }
+        if (it.hasExtra("break_reminder")) {
+            breakReminderEnabled = it.getBooleanExtra("break_reminder", breakReminderEnabled)
+        }
+        if (::renderer.isInitialized) {
+            renderer.casStrength = casStrength
+        }
+        thermalGovernor.enabled = thermalGovEnabled
+        thermalGovernor.breakReminderEnabled = breakReminderEnabled
     }
 
     private fun dimLevelValue(idx: Int): Float = when (idx) {
@@ -264,6 +309,12 @@ class MainActivity : Activity() {
         use60Hz = prefs.getBoolean("use_60hz", true)
         wifiMode = prefs.getBoolean("wifi_mode", false)
         wifiHost = prefs.getString("wifi_host", "") ?: ""
+        casStrength = prefs.getFloat("cas_strength", 0.55f).coerceIn(0f, 1f)
+        thermalGovEnabled = prefs.getBoolean("thermal_gov_enabled", true)
+        breakReminderEnabled = prefs.getBoolean("break_reminder", true)
+        renderer.casStrength = casStrength
+        thermalGovernor.enabled = thermalGovEnabled
+        thermalGovernor.breakReminderEnabled = breakReminderEnabled
         autoHideHud = !benchmarkMode
         dimIdx = prefs.getInt("dim_idx", 0).coerceIn(0, 2)
     }
@@ -281,6 +332,9 @@ class MainActivity : Activity() {
             .putBoolean("use_60hz", use60Hz)
             .putBoolean("wifi_mode", wifiMode)
             .putString("wifi_host", wifiHost)
+            .putFloat("cas_strength", casStrength)
+            .putBoolean("thermal_gov_enabled", thermalGovEnabled)
+            .putBoolean("break_reminder", breakReminderEnabled)
             .putInt("dim_idx", dimIdx)
             .apply()
     }
@@ -390,10 +444,12 @@ class MainActivity : Activity() {
         }
         btnRefresh = makeToggleButton(if (use60Hz) "60Hz COOL" else "120Hz SMOOTH") {
             use60Hz = !use60Hz
-            applyDisplayRefreshRate(use60Hz)
+            applyEffectiveRefreshRate()
             btnRefresh.text = if (use60Hz) "60Hz COOL" else "120Hz SMOOTH"
             saveCalibration()
-            showCalibToast(if (use60Hz) "60Hz Cool Mode" else "120Hz Smooth Mode")
+            showCalibToast(
+                if (govForce60Hz && !use60Hz) "Thermal Gov holding 60Hz" else if (use60Hz) "60Hz Cool Mode" else "120Hz Smooth Mode",
+            )
         }
         row2.addView(btnRefresh)
         row2.addView(makeToggleButton("RESET") {
@@ -402,14 +458,74 @@ class MainActivity : Activity() {
             renderer.k1 = 0.55f
             renderer.k2 = -0.04f
             renderer.caOffset = 0.012f
+            casStrength = 0.55f
+            renderer.casStrength = casStrength
+            thermalGovEnabled = true
+            breakReminderEnabled = true
+            thermalGovernor.enabled = true
+            thermalGovernor.breakReminderEnabled = true
+            thermalGovernor.reset()
             use60Hz = true
-            applyDisplayRefreshRate(true)
+            govStage = ThermalGovernor.STAGE_COOL
+            govForce60Hz = false
+            govMinPanel = 0.15f
+            renderer.softDim = 1.0f
+            applyEffectiveRefreshRate()
+            applyEffectiveBrightness()
+            applyRenderScale(1.0f)
             btnRefresh.text = "60Hz COOL"
+            btnCas.text = casLabel(casStrength)
+            btnGov.text = "GOV:AUTO"
+            btnBreak.text = "BRK:20M"
             saveCalibration()
             refreshCalibText()
             showCalibToast("Reset to JioDive defaults")
         })
         calibDrawer.addView(row2)
+
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = 8 }
+        }
+        btnCas = makeToggleButton(casLabel(casStrength)) {
+            casStrength = nextCasStrength(casStrength)
+            renderer.casStrength = casStrength
+            btnCas.text = casLabel(casStrength)
+            saveCalibration()
+            showCalibToast("${casLabel(casStrength)} sharpen")
+        }
+        btnGov = makeToggleButton(if (thermalGovEnabled) "GOV:AUTO" else "GOV:OFF") {
+            thermalGovEnabled = !thermalGovEnabled
+            thermalGovernor.enabled = thermalGovEnabled
+            if (!thermalGovEnabled) {
+                thermalGovernor.reset()
+                govStage = ThermalGovernor.STAGE_COOL
+                govForce60Hz = false
+                govMinPanel = 0.15f
+                renderer.softDim = 1.0f
+                applyEffectiveRefreshRate()
+                applyEffectiveBrightness()
+                applyRenderScale(1.0f)
+            }
+            btnGov.text = if (thermalGovEnabled) "GOV:AUTO" else "GOV:OFF"
+            saveCalibration()
+            showCalibToast(if (thermalGovEnabled) "Thermal Governor AUTO" else "Thermal Governor OFF")
+        }
+        btnBreak = makeToggleButton(if (breakReminderEnabled) "BRK:20M" else "BRK:OFF") {
+            breakReminderEnabled = !breakReminderEnabled
+            thermalGovernor.breakReminderEnabled = breakReminderEnabled
+            btnBreak.text = if (breakReminderEnabled) "BRK:20M" else "BRK:OFF"
+            saveCalibration()
+            showCalibToast(if (breakReminderEnabled) "20m Break Reminder ON" else "Break Reminder OFF")
+        }
+        row3.addView(btnCas)
+        row3.addView(btnGov)
+        row3.addView(btnBreak)
+        calibDrawer.addView(row3)
 
         return FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -533,7 +649,7 @@ class MainActivity : Activity() {
 
         btnBright = makeToggleButton(dimLevelLabel(dimIdx)) {
             dimIdx = (dimIdx + 1) % 3
-            applyBrightness(dimLevelValue(dimIdx))
+            applyEffectiveBrightness()
             btnBright.text = dimLevelLabel(dimIdx)
             saveCalibration()
         }
@@ -610,10 +726,114 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
-        lp.screenBrightness = 0.35f
+        lp.screenBrightness = dimLevelValue(dimIdx)
         window.attributes = lp
-        applyDisplayRefreshRate(use60Hz)
+        applyEffectiveRefreshRate()
         currentDisplay()?.let { imuTrackerOrNull()?.displayRotation = it.rotation }
+    }
+
+    private fun casLabel(strength: Float): String = when {
+        strength >= 0.75f -> "CAS:HIGH"
+        strength >= 0.25f -> "CAS:MED"
+        else -> "CAS:OFF"
+    }
+
+    private fun casTagShort(strength: Float): String = when {
+        strength >= 0.75f -> "H"
+        strength >= 0.25f -> "M"
+        else -> "0"
+    }
+
+    private fun nextCasStrength(strength: Float): Float = when {
+        strength < 0.25f -> 0.55f
+        strength < 0.75f -> 0.85f
+        else -> 0.0f
+    }
+
+    private fun applyEffectiveBrightness() {
+        val target = if (govStage > ThermalGovernor.STAGE_COOL) {
+            max(dimLevelValue(dimIdx), govMinPanel)
+        } else {
+            dimLevelValue(dimIdx)
+        }
+        applyBrightness(target)
+    }
+
+    private fun applyEffectiveRefreshRate() {
+        applyDisplayRefreshRate(use60Hz || govForce60Hz)
+    }
+
+    private fun applyRenderScale(scale: Float) {
+        if (!::glView.isInitialized) return
+        if (nativeSurfaceW <= 0 && glView.width > 0 && glView.height > 0) {
+            nativeSurfaceW = glView.width
+            nativeSurfaceH = glView.height
+        }
+        if (nativeSurfaceW <= 0 || nativeSurfaceH <= 0) return
+        if (abs(scale - appliedScale) < 0.02f) return
+        appliedScale = scale
+        val targetW = ((nativeSurfaceW * scale).toInt() and 0x7FFFFFFE).coerceAtLeast(960)
+        val targetH = ((nativeSurfaceH * scale).toInt() and 0x7FFFFFFE).coerceAtLeast(540)
+        glView.holder.setFixedSize(targetW, targetH)
+    }
+
+    private fun evaluateThermalGovernor(batTempC: Float) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val pm = powerManager
+        val thStatus = if (pm != null) pm.currentThermalStatus else 0
+        if (pm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && (nowMs - lastHeadroomMs) >= 10_000L) {
+            lastHeadroomMs = nowMs
+            val hr = try {
+                pm.getThermalHeadroom(0)
+            } catch (_: Exception) {
+                Float.NaN
+            }
+            if (!hr.isNaN() && hr >= 0f) {
+                cachedHeadroom = hr
+            }
+        }
+
+        val dec = thermalGovernor.evaluate(
+            nowMs = nowMs,
+            headroom = cachedHeadroom,
+            thermalStatus = thStatus,
+            batTempC = batTempC,
+            connected = poseConnected && videoConnected,
+            forcedStage = forcedGovStage,
+        )
+
+        if (dec.stageChanged || abs(renderer.softDim - dec.softDim) > 0.02f) {
+            govStage = dec.stage
+            govForce60Hz = dec.force60Hz
+            govMinPanel = dec.minPanelBrightness
+            renderer.softDim = dec.softDim
+            applyEffectiveBrightness()
+            applyEffectiveRefreshRate()
+            applyRenderScale(dec.renderScale)
+            if (dec.stageChanged) {
+                val effFps = if (use60Hz || dec.force60Hz) 60 else 120
+                Log.i("T8VR", "ThermalGovernor -> stage=${dec.stage} (${dec.label}) softDim=${dec.softDim} scale=${dec.renderScale} fpsCap=$effFps")
+                if (!benchmarkMode) {
+                    showCalibToast("Thermal Gov: ${dec.label}")
+                }
+            }
+        }
+        val effFps = if (use60Hz || govForce60Hz) 60 else 120
+        if (poseConnected && (dec.stage != lastSentThermalStage || effFps != lastSentThermalFps) &&
+            (dec.stage > ThermalGovernor.STAGE_COOL || lastSentThermalStage > ThermalGovernor.STAGE_COOL)
+        ) {
+            lastSentThermalStage = dec.stage
+            lastSentThermalFps = effFps
+            netClient.sendInputAction(
+                Protocol.INPUT_ACTION_THERMAL_HINT,
+                arg0 = dec.renderScale,
+                arg1 = batTempC,
+                flags = effFps,
+            )
+        }
+        if (dec.breakMinutesDue > 0 && !benchmarkMode) {
+            showCalibToast("${dec.breakMinutesDue}m VR session — take a brief eye break")
+        }
     }
 
     private fun applyDisplayRefreshRate(prefer60Hz: Boolean) {
@@ -676,6 +896,9 @@ class MainActivity : Activity() {
         val battIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val tempTenths = battIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
         val tempC = tempTenths / 10f
+        if ((hudTickCount % 4) == 0) {
+            evaluateThermalGovernor(tempC)
+        }
         val dec = decoder
         val modeTag = if (wifiMode) "WIFI" else "USB"
         val linkStr = if (poseConnected && videoConnected) {
@@ -687,7 +910,7 @@ class MainActivity : Activity() {
         }
         val line = String.format(
             Locale.US,
-            "%s | IMU %.0fHz | Disp %.0f | Vid %.0f | Echo %.1fms | Jit %.1fms | Dec %.1fms | Draw %.2fms | %.1f°C",
+            "%s | IMU %.0fHz | Disp %.0f | Vid %.0f | Echo %.1fms | Jit %.1fms | Dec %.1fms | Draw %.2fms | %.1f°C | CAS:%s | G%d",
             linkStr,
             imuTracker.measuredHz,
             renderer.renderFps,
@@ -697,6 +920,8 @@ class MainActivity : Activity() {
             dec?.lastDecodeMs ?: 0f,
             renderer.drawSubmitMs,
             tempC,
+            casTagShort(casStrength),
+            govStage,
         )
         hudText.text = line
         if ((hudTickCount++ % 2) == 0) {

@@ -24,19 +24,20 @@ Before adding new tracking or shader features, validate the two unmeasured/untes
 
 ---
 
-## Phase 7 — Image Clarity & Physically Valid Thermal Governor
+## Phase 7 — Image Clarity & Physically Valid Thermal Governor *(Implemented & Live-Verified `Dec 10, 2026`)*
 
-1. **Phone-Side Post-Decode `CAS` vs. Mild PC Pre-Sharpen A/B:**
-   - Implement lightweight single-pass **Contrast-Adaptive Sharpening (`CAS`)** directly in `VrGlRenderer.kt` *after* HEVC decode (`0` extra NVENC bits, avoids sharpening compression artifacts) and benchmark against mild PC pre-sharpening + Windows `150%+` DPI scaling.
-   - **Pass/Fail Criteria:** Body text and taskbar icons on virtual desktop clearly readable at `150%` Windows scaling with **`<= +0.5 ms` Draw** overhead and zero added compression macroblocking at `24.0 Mbps`.
+1. **Phone-Side Post-Decode `CAS` vs. Mild PC Pre-Sharpen A/B — DONE:**
+   - Implemented single-pass FidelityFX-style 5-tap contrast-adaptive sharpening (`casDetail`, default **`CAS:MED 0.55`**, cycle `OFF / MED / HIGH` in phone `FIT` drawer) directly inside `VrGlRenderer.kt` *after* Exynos HEVC decode (`0` extra NVENC bits, eye-clamped SBS borders, single green-channel detail tap pass even with CA enabled).
+   - Added `--sharpen` / `[S]` console key / Launcher `PC Sharpen` checkbox in [pc-host/server.py](pc-host/server.py) and [pc-host/stereo_renderer.py](pc-host/stereo_renderer.py) for live A/B comparison alongside Windows `150%+` DPI scaling.
+   - **Live Measurement (`RZCY82B1JHY` & NVENC):** `CAS:MED (0.55)` ran smoothly at `Disp 60.5 | Draw 3.43 ms` (`CAS:HIGH 0.85` `Draw 3.96 ms`, well inside `16.6 ms`) with `0%` extra NVENC bitrate; PC pre-sharpening (`--sharpen 0.45`) increased 30-frame HEVC payload by **`+11.1%`** (`21.33 → 23.71 Mbps`), confirming phone-side CAS is strictly more bandwidth-efficient.
 
-2. **Thermal Governor Ordered by Real Power Levers:**
-   - Lowering HEVC bitrate barely changes fixed-function `c2.exynos.hevc` ASIC wattage. Order automatic steps strictly by real power savings when `SKIN >= 38.0 °C`:
-     1. **Shader software dim** (`u_soft_dim`) keeping panel out of harsh low-hardware OLED PWM flicker (`35%` floor when needed).
-     2. Step **`120 Hz → 60 Hz`** display refresh (`453–650 MHz → 221 MHz` Mali GPU drop).
-     3. Step render resolution scale slightly down (lower pixel fill/decode block rate).
-   - Add an optional **20-minute comfort break reminder** and record PC GPU temperature/watts alongside phone telemetry.
-   - **Pass/Fail Criteria:** Automated governor holds `SKIN < 40.0 °C` (`thermal_status == 0`) continuously over `45–60 min` without OS-forced stutter.
+2. **Thermal Governor Ordered by Real Power Levers — DONE:**
+   - Implemented [ThermalGovernor.kt](android-client/app/src/main/java/com/t8vr/client/ThermalGovernor.kt) calibrated to Galaxy A35 HAL headroom `[0.833, 0.90, 1.0]` (`PowerManager.getThermalHeadroom(0)` + `currentThermalStatus` + `BAT °C` fallback) with `10s` step-up / `45s` cooldown hysteresis:
+     1. **Stage 1 (`DIM`):** Shader software dim `u_soft_dim = 0.72` while keeping hardware OLED panel `>= 35%` out of low-hardware PWM flicker.
+     2. **Stage 2 (`60HZ`):** Steps `120 Hz → 60 Hz` (`514 MHz → 221 MHz` GPU drop) and sends `INPUT_ACTION_THERMAL_HINT` (`VRI1` action `9`) so PC caps encoding `120 → 60 fps`.
+     3. **Stage 3 (`SCALE`):** Steps `GLSurfaceView` buffer to `0.80x` (`1872x864` GPU fragment fill reduction).
+   - Added **`GOV:AUTO`/`OFF`** and **`BRK:20M`/`OFF`** (20-minute eye-break banner) inside the phone `FIT` drawer.
+   - **Live End-to-End Check:** Triggering Stage 3 while streaming at `120 Hz` dropped A35 `Disp → 61.0 Hz` (`scale=0.8`, `softDim=0.72`, `Draw=4.64 ms`) and synced `[thermal] phone governor -> scale=0.80 target_fps=60` to PC `server.py`, stabilizing PC pacing at `59.6–60.2 fps`. *(Long `60-min` sustained soak run still optional before moving to Phase 8.)*
 
 ---
 

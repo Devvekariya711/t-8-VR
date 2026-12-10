@@ -24,6 +24,10 @@ class VrGlRenderer(
     @Volatile var lensWarpEnabled = true
     @Volatile var predictEnabled = true
     @Volatile var gridEnabled = false
+    @Volatile var casStrength = 0.55f
+    @Volatile var softDim = 1.0f
+    @Volatile var videoWidthPx = 2340
+    @Volatile var videoHeightPx = 1080
     @Volatile var screenIpdMm = 74.0f
     @Volatile var zoom = 1.11f
     @Volatile var k1 = 0.25f
@@ -54,6 +58,9 @@ class VrGlRenderer(
     private var uEyeAspectLoc = -1
     private var uCaOffsetLoc = -1
     private var uGridEnabledLoc = -1
+    private var uCasStrengthLoc = -1
+    private var uSoftDimLoc = -1
+    private var uTexelStepLoc = -1
     private var uTexLoc = -1
 
     private var viewW = 2340
@@ -113,6 +120,9 @@ class VrGlRenderer(
         uEyeAspectLoc = GLES30.glGetUniformLocation(program, "u_eye_aspect")
         uCaOffsetLoc = GLES30.glGetUniformLocation(program, "u_ca_offset")
         uGridEnabledLoc = GLES30.glGetUniformLocation(program, "u_grid_enabled")
+        uCasStrengthLoc = GLES30.glGetUniformLocation(program, "u_cas_strength")
+        uSoftDimLoc = GLES30.glGetUniformLocation(program, "u_soft_dim")
+        uTexelStepLoc = GLES30.glGetUniformLocation(program, "u_texel_step")
         uTexLoc = GLES30.glGetUniformLocation(program, "u_tex")
 
         onSurfaceReady(Surface(st))
@@ -198,6 +208,13 @@ class VrGlRenderer(
         GLES30.glUniform1f(uEyeAspectLoc, eyeAspect)
         GLES30.glUniform1f(uCaOffsetLoc, caOffset)
         GLES30.glUniform1i(uGridEnabledLoc, if (gridEnabled) 1 else 0)
+        GLES30.glUniform1f(uCasStrengthLoc, casStrength)
+        GLES30.glUniform1f(uSoftDimLoc, softDim)
+        GLES30.glUniform2f(
+            uTexelStepLoc,
+            1.0f / videoWidthPx.coerceAtLeast(320),
+            1.0f / videoHeightPx.coerceAtLeast(240),
+        )
 
         quadBuf.position(0)
         GLES30.glEnableVertexAttribArray(0)
@@ -279,6 +296,9 @@ uniform float u_zoom;
 uniform float u_eye_aspect;
 uniform float u_ca_offset;
 uniform int u_grid_enabled;
+uniform float u_cas_strength;
+uniform float u_soft_dim;
+uniform vec2 u_texel_step;
 
 in vec2 v_ndc;
 out vec4 frag_color;
@@ -310,9 +330,33 @@ vec4 sampleEye(vec2 eye_uv) {
     if (eye_uv.x < 0.0 || eye_uv.x > 1.0 || eye_uv.y < 0.0 || eye_uv.y > 1.0) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
-    float sbs_u = (float(u_eye_index) + eye_uv.x) * 0.5;
+    float eye_lo = float(u_eye_index) * 0.5;
+    float eye_hi = eye_lo + 0.5;
+    float sbs_u = eye_lo + eye_uv.x * 0.5;
     vec2 st_uv = (u_st_matrix * vec4(sbs_u, eye_uv.y, 0.0, 1.0)).xy;
     return texture(u_tex, st_uv);
+}
+
+vec3 casDetail(vec2 eye_uv, vec3 center) {
+    if (u_cas_strength <= 0.01) {
+        return vec3(0.0);
+    }
+    float eye_lo = float(u_eye_index) * 0.5 + 0.0004;
+    float eye_hi = float(u_eye_index) * 0.5 + 0.5 - 0.0004;
+    float sbs_u = float(u_eye_index) * 0.5 + eye_uv.x * 0.5;
+    float du = u_texel_step.x;
+    float dv = u_texel_step.y;
+    vec3 l = texture(u_tex, (u_st_matrix * vec4(max(eye_lo, sbs_u - du), eye_uv.y, 0.0, 1.0)).xy).rgb;
+    vec3 r = texture(u_tex, (u_st_matrix * vec4(min(eye_hi, sbs_u + du), eye_uv.y, 0.0, 1.0)).xy).rgb;
+    vec3 u = texture(u_tex, (u_st_matrix * vec4(sbs_u, min(0.9996, eye_uv.y + dv), 0.0, 1.0)).xy).rgb;
+    vec3 d = texture(u_tex, (u_st_matrix * vec4(sbs_u, max(0.0004, eye_uv.y - dv), 0.0, 1.0)).xy).rgb;
+
+    vec3 mn = min(center, min(min(l, r), min(u, d)));
+    vec3 mx = max(center, max(max(l, r), max(u, d)));
+    vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);
+    float w = -u_cas_strength * 0.14 * sqrt((amp.r + amp.g * 2.0 + amp.b) * 0.25);
+    vec3 sharp = clamp((center + w * (l + r + u + d)) / (1.0 + 4.0 * w), 0.0, 1.0);
+    return sharp - center;
 }
 
 void main() {
@@ -334,13 +378,18 @@ void main() {
         if (uv_g.x < 0.0 || uv_g.x > 1.0 || uv_g.y < 0.0 || uv_g.y > 1.0) {
             col = vec4(0.0, 0.0, 0.0, 1.0);
         } else {
+            vec3 cg = sampleEye(uv_g).rgb;
             float r = sampleEye(uv_r).r;
-            float g = sampleEye(uv_g).g;
             float b = sampleEye(uv_b).b;
-            col = vec4(r, g, b, 1.0);
+            vec3 rgb = vec3(r, cg.g, b) + casDetail(uv_g, cg);
+            col = vec4(clamp(rgb, 0.0, 1.0), 1.0);
         }
     } else {
-        col = sampleEye(mapEyeUv(p_base, dist_scale, 1.0));
+        vec2 uv_c = mapEyeUv(p_base, dist_scale, 1.0);
+        col = sampleEye(uv_c);
+        if (uv_c.x >= 0.0 && uv_c.x <= 1.0 && uv_c.y >= 0.0 && uv_c.y <= 1.0) {
+            col.rgb = clamp(col.rgb + casDetail(uv_c, col.rgb), 0.0, 1.0);
+        }
     }
 
     // Head-locked calibration circle, crosshair & optical grid: stays dead-still even with ATW:ON.
@@ -376,6 +425,7 @@ void main() {
         col.rgb = mix(col.rgb, ov_col, ov_alpha);
     }
 
+    col.rgb *= u_soft_dim;
     frag_color = col;
 }""".trimIndent()
     }

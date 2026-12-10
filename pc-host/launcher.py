@@ -39,6 +39,7 @@ class LauncherApp:
         self.mode_var = tk.StringVar(value="desktop")
         self.profile_var = tk.StringVar(value="cool60")
         self.gaze_var = tk.BooleanVar(value=True)
+        self.sharpen_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Starting USB Desktop Cinema...")
         self.detail_var = tk.StringVar(value="Phone: checking USB...")
         self.media_path: str | None = None
@@ -139,6 +140,19 @@ class LauncherApp:
                 pady=4,
                 font=("Segoe UI", 9),
             ).pack(side="left", padx=3)
+
+        tk.Checkbutton(
+            lf,
+            text="PC Sharpen",
+            variable=self.sharpen_var,
+            command=self.restart_stream,
+            bg=bg,
+            fg=fg,
+            selectcolor="#1C2938",
+            activebackground=bg,
+            activeforeground=fg,
+            font=("Segoe UI", 9),
+        ).pack(side="right", padx=(0, 6))
 
         tk.Checkbutton(
             lf,
@@ -253,6 +267,8 @@ class LauncherApp:
             cmd.extend(["--bitrate", "30"])
         if not self.gaze_var.get():
             cmd.append("--no-gaze")
+        if self.sharpen_var.get():
+            cmd.extend(["--sharpen", "0.45"])
 
         if mode == "steamvr" and find_steamvr_runtime() is None:
             self.status_var.set("SteamVR mode active (waiting — install SteamVR in Steam)")

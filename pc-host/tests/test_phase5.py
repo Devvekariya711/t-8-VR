@@ -24,6 +24,7 @@ from protocol import (  # noqa: E402
     INPUT_ACTION_MENU,
     INPUT_ACTION_RIGHT_CLICK,
     INPUT_ACTION_SCROLL,
+    INPUT_ACTION_THERMAL_HINT,
     INPUT_STRUCT,
     InputPacket,
 )
@@ -229,6 +230,7 @@ def test_launcher_gui_constructs_cleanly(monkeypatch) -> None:
         app.mode_var.set("mtp")
         assert app.profile_var.get() == "smooth120"
         assert app.mode_var.get() == "mtp"
+        assert app.sharpen_var.get() is False
         app.on_close()
     finally:
         try:
@@ -339,3 +341,38 @@ def test_accept_loops_idle_without_nameerror() -> None:
         stop_ev.set()
         pose_srv.close()
         video_srv.close()
+
+
+def test_phase7_thermal_hint_and_pc_sharpen_pipeline() -> None:
+    content = ContentState(mode="desktop")
+    gaze = GazeMouseController(enabled=False)
+    lock = threading.Lock()
+    pkt = InputPacket(seq_id=7, action=INPUT_ACTION_THERMAL_HINT, client_ts_ns=1234, arg0=0.80, arg1=36.6, flags=60)
+    handle_input_packet(pkt, lock, content, gaze)
+    assert content.thermal_fps_cap == 60
+
+    renderer = StereoTestRenderer(width=1280, height=720, fov_y_deg=110.0)
+    try:
+        img = np.zeros((360, 640, 4), dtype=np.uint8)
+        img[:, :, 3] = 255
+        img[100:260, 200:440, :3] = 160
+        img[140:220, 240:400, :3] = 90
+        renderer.upload_bgra(640, 360, img.tobytes())
+        apply_projection_layout(renderer, "desktop", "flat")
+
+        y_off = np.empty((720, 1280), dtype=np.uint8)
+        uv_off = np.empty((360, 1280), dtype=np.uint8)
+        y_on = np.empty((720, 1280), dtype=np.uint8)
+        uv_on = np.empty((360, 1280), dtype=np.uint8)
+
+        renderer.pc_sharpen = 0.0
+        renderer.render_nv12((1.0, 0.0, 0.0, 0.0), 0.0, y_off, uv_off)
+        renderer.pc_sharpen = 0.45
+        renderer.render_nv12((1.0, 0.0, 0.0, 0.0), 0.0, y_on, uv_on)
+
+        # Edge regions sharpen without shifting flat regions
+        diff = np.abs(y_on.astype(np.int32) - y_off.astype(np.int32))
+        assert int(diff.max()) > 2
+        assert float(diff.mean()) < 5.0
+    finally:
+        renderer.close()
