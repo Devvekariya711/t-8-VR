@@ -11,13 +11,12 @@
 
 Before adding new tracking or shader features, validate the two unmeasured/untested assumptions in Chapter 1:
 
-1. **Real `240 fps` Motion-to-Photon (MTP) & `60 Hz` vs `120 Hz` Blur/Comfort Test:**
-   - Use **`pc-host/server.py --mode mtp`** (high-contrast sweep/flash test pattern) + a second phone camera at `240 fps` (`4.17 ms/frame`) framing both the headset physical rim and the lens image while oscillating `~30°`.
-   - Count frames between physical headset turn onset and virtual edge convergence (`Echo ~47–58 ms` measured vs **real optical rotational MTP** with `ATW:ON`).
-   - Restore user-selectable **`Cool (60 Hz)`** vs **`Smooth (120 Hz)`** toggle in phone `FIT` drawer and [pc-host/launcher.py](pc-host/launcher.py), then run equal-baseline `20-min` sessions logging both phone temps and PC `nvidia-smi` GPU temps.
-   - **Pass/Fail Criteria:**
-     - Real measured `ATW:ON` rotational MTP **`<= 20 ms`** (target `1–4` frames at `240 fps`).
-     - With passive + optional fan/graphite mod, `120 Hz` sustains **`>= 20 min` with `SKIN < 40.0 °C`** (`thermal_status == 0`) OR `60 Hz` sustains **`60 min` with `SKIN < 40.0 °C`** (`thermal_status == 0`) while PC RTX 4060 stays `< 82 °C` on AC Performance power.
+1. **Real `240 fps` Motion-to-Photon (MTP) & `60 Hz` vs `120 Hz` Blur/Comfort Test — PASSED (`Dec 10, 2026`):**
+   - Filmed `pc-host/server.py --mode mtp` at `240.0 fps` (`4.17 ms/frame`, Pixel 8a) and toggled `60 Hz → 120 Hz` in screen recording (`Draw 13.44 ms → 5.16–6.01 ms` at `Disp 117–119 Hz`).
+   - Optical tracking across `97.5s–100.3s` showed `ATW:ON` reversing within `1` refresh (`~8.3–16.7 ms`, cross-correlation peak `0–2 frames` / `0–8.3 ms`, `r = 0.87–0.91`), far below `64.5–68.0 ms` `Echo`, passing the **`<= 20 ms`** gate.
+   - Completed sequential equal-baseline **`20-min`** USB Desktop Cinema runs (`dim 35%`, `6 min` black-screen cooldown between runs) in [comfort_60hz.csv](comfort_60hz.csv) and [comfort_120hz.csv](comfort_120hz.csv):
+     - **`60 Hz` Cool (`24.0 Mbps`):** `SKIN 32.4 → 36.8 °C` (`+4.4 °C`), `BAT 31.0 → 34.5 °C`, GPU locked `221.0 MHz`, `Echo 61.71 ms`, `Draw 7.70 ms`, `Th = 0`, RTX 4060 max **`61.0 °C`**.
+     - **`120 Hz` Smooth (`30.0 Mbps`):** `SKIN 33.5 → 39.5 °C` (`+6.0 °C`, rising `~0.1 °C/min`), `BAT 32.9 → 37.0 °C`, GPU `513.9 MHz` avg (`221–650 MHz`), `Echo 53.16 ms`, `Draw 3.94 ms`, `Th = 0`, RTX 4060 max **`62.0 °C`**. *(Passes `>= 20 min < 40.0 °C`, confirming Phase 7's `120 → 60 Hz` governor is needed beyond ~25–30 min passive `120 Hz`.)*
 
 2. **Live SteamVR & OpenXR Validation (`steamvr-driver/`):**
    - Install **Steam + SteamVR** on PC, run `steamvr-driver/validate_live_steamvr.ps1`, register `driver_t8vr.dll`, verify room setup, compositor `Present`, and SteamVR as OpenXR runtime in a real SteamVR/OpenXR app.

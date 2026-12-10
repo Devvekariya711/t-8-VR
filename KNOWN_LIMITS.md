@@ -10,8 +10,9 @@ This file separates **verified capabilities** on the tested **Galaxy A35 5G (`SM
 | :--- | :--- | :--- |
 | **Network + Decode Echo RTT** | **Measured** (PC & Android logs) | **`46.9–58.3 ms`** steady over USB (`adb reverse`), **`59.5–64.6 ms`** steady over Wi-Fi (`thermal_matrix_summary.csv`). |
 | **Phone Decode & GL Draw** | **Measured** (`VideoDecoder` / `VrGlRenderer`) | `Dec 9.7–16.0 ms` (`c2.exynos.hevc.decoder`, `feature-low-latency = 0`); `Draw 3.7–8.5 ms`. |
-| **Perceived Rotational MTP (`~8–16 ms`)** | **Calculated Estimate — Not Yet Filmed** | Wait for Phase 6 `240 fps` slow-motion camera test (`--mode mtp`) to verify true photon latency with `ATW:ON`. |
-| **Phone GPU Clocks & Battery Draw** | **Measured** (`/sys/kernel/gpu/gpu_clock`, `dumpsys battery`) | `60 Hz = 221.0 MHz` floor; `120 Hz = 453–650 MHz`. USB Battery Protection holds `85% → 84%` over 30 min (`-1 to -2 mA`). |
+| **Perceived Rotational MTP (`<= 16.7 ms` @ `60 Hz`)** | **Measured** (`240 fps` camera, Pixel 8a `4.17 ms/frame` + screen rec) | In `--mode mtp` at `60 Hz`, world-locked bar reversed within `1` refresh (`~8.3–16.7 ms`; cross-corr peak `0–2 frames` / `0–8.3 ms`, `r = 0.87–0.91`) instead of waiting `64.5–68.0 ms` (`~16` frames) `Echo`. Continuous hand-rock overlaps roll/pan within `~1` refresh (`<= 16.7 ms`). |
+| **Phone GPU Clocks & 20-Min Comfort** | **Measured** (`comfort_60hz.csv`, `comfort_120hz.csv`) | `60 Hz` (`20 min`): `SKIN 32.4 → 36.8 °C` (`+4.4 °C`), `AP 36.3 → 40.4 °C`, GPU `221.0 MHz`, `Echo 61.71 ms`, `Draw 7.70 ms`, `Th=0`. `120 Hz` (`20 min`): `SKIN 33.5 → 39.5 °C` (`+6.0 °C`), `AP 39.3 → 44.9 °C`, GPU `513.9 MHz` avg (`221–650 MHz`), `Echo 53.16 ms`, `Draw 3.94 ms`, `Th=0`. |
+| **PC RTX 4060 Load & Thermals** | **Measured** (`nvidia-smi` during `20-min` runs) | Peaked at `61.0 °C` (`60 Hz`, avg `56.07 °C`, `7.22 W`) and `62.0 °C` (`120 Hz`, avg `52.74 °C`, `7.34 W`), well under `82 °C`. |
 | **Safe Sustained Skin Limit** | **Measured** (`dumpsys thermalservice`) | Android flips `thermal_status` from `0 → 1` (`LIGHT` throttling) when **`SKIN >= 40.1 °C`** (`AP >= 46.0 °C`). |
 
 ---
@@ -25,7 +26,7 @@ This file separates **verified capabilities** on the tested **Galaxy A35 5G (`SM
 - **Thermal Ceiling of Passive Phone Chassis:** PC offload eliminates heavy 3D shader heat, but AMOLED + PMIC + hardware decode in a semi-closed shell still gradually warms over long sessions unless vented/cooled.
 - **JioDive Ergonomics & Condensation:** Face weight, glasses clearance, and lens fogging are physical shell constraints.
 - **Wireless RF Airtime Variance:** Even with UDP `9946` discovery + ABR (`10.0 Mbps` baseline), shared Wi-Fi adds `~5–12+ ms` jitter vs. `USB` (`24.0 Mbps`). Use USB for serious latency/thermal runs.
-- **PC Laptop Thermal Budget:** Running game/3D rendering + NVENC + DXGI capture + OpenCV vision pulls substantial RTX 4060 + CPU power; keep the laptop on AC power in Performance mode.
+- **PC Laptop Thermal Budget:** Running game/3D rendering + NVENC + DXGI capture + OpenCV vision pulls more RTX 4060 + CPU power than synthetic Desktop Cinema (`61–62 °C` max measured at `~7.3 W` GPU); keep the laptop on AC power in Performance mode when adding live 3D games + webcam 6DoF.
 
 ---
 

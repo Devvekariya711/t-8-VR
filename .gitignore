@@ -31,3 +31,4 @@ Thumbs.db
 .DS_Store
 scratch_*.csv
 smoke_matrix_*.csv
+*.mp4
