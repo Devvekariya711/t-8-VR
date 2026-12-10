@@ -27,7 +27,14 @@ from protocol import (  # noqa: E402
     INPUT_STRUCT,
     InputPacket,
 )
-from server import ContentState, apply_projection_layout, handle_input_packet  # noqa: E402
+from server import (  # noqa: E402
+    ContentState,
+    PoseState,
+    _pose_accept_loop,
+    _video_accept_loop,
+    apply_projection_layout,
+    handle_input_packet,
+)
 from steamvr_bridge import (  # noqa: E402
     DEFAULT_DRIVER_DIR,
     SV_BTN_A,
@@ -282,3 +289,53 @@ def test_nvidia_smi_parsing_and_steamvr_preflight(tmp_path: Path, monkeypatch) -
     assert st_ready["steamvr_installed"] is True
     assert st_ready["vrstartup_path"] is not None
     assert st_ready["ready"] is True
+
+
+def test_accept_loops_idle_without_nameerror() -> None:
+    import socket
+    from server import CalibState
+    from opentrack_bridge import OpenTrackSender
+
+    stop_ev = threading.Event()
+    pose_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    video_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    pose_srv.bind(("127.0.0.1", 0))
+    video_srv.bind(("127.0.0.1", 0))
+    pose_srv.listen(1)
+    video_srv.listen(1)
+
+    t1 = threading.Thread(
+        target=_pose_accept_loop,
+        args=(
+            pose_srv,
+            threading.Lock(),
+            PoseState(),
+            {"sock": None},
+            threading.Lock(),
+            CalibState(),
+            threading.Lock(),
+            ContentState(),
+            GazeMouseController(enabled=False),
+            SteamVRBridge(),
+            OpenTrackSender(enabled=False),
+            stop_ev,
+        ),
+        daemon=True,
+    )
+    t2 = threading.Thread(
+        target=_video_accept_loop,
+        args=(video_srv, threading.Lock(), {"sock": None}, threading.Event(), stop_ev, True),
+        daemon=True,
+    )
+    try:
+        t1.start()
+        t2.start()
+        assert t1.is_alive() and t2.is_alive()
+        stop_ev.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert not t1.is_alive() and not t2.is_alive()
+    finally:
+        stop_ev.set()
+        pose_srv.close()
+        video_srv.close()

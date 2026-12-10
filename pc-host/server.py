@@ -227,6 +227,23 @@ def _bind_tcp_listener(bind_host: str, port: int) -> socket.socket:
     return srv
 
 
+def _adb_reverse_missing(adb: str, pose_port: int, video_port: int, no_win: int) -> bool:
+    """Return True when an online USB device lacks `pose_port` or `video_port` reverse forwarding."""
+    try:
+        res = subprocess.run(
+            [adb, "reverse", "--list"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            creationflags=no_win,
+        )
+        if res.returncode != 0:
+            return False
+        return (f"tcp:{pose_port}" not in res.stdout) or (f"tcp:{video_port}" not in res.stdout)
+    except Exception:
+        return False
+
+
 def setup_adb_reverse(pose_port: int = POSE_PORT, video_port: int = VIDEO_PORT) -> bool:
     adb = find_adb()
     if not adb:
@@ -450,10 +467,22 @@ def _video_accept_loop(
     is_wifi: bool = False,
 ) -> None:
     srv.settimeout(0.5)
+    adb = find_adb() if not is_wifi else None
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    last_adb_check = time.monotonic()
     while not stop_ev.is_set():
         try:
             conn, addr = srv.accept()
         except TimeoutError:
+            if not is_wifi and adb:
+                with client_lock:
+                    disconnected = client_holder["sock"] is None
+                now = time.monotonic()
+                if disconnected and (now - last_adb_check) >= 1.5:
+                    last_adb_check = now
+                    if _adb_reverse_missing(adb, POSE_PORT, VIDEO_PORT, no_win):
+                        print("[adb] USB transport reset detected; restoring adb reverse tunnels...")
+                        setup_adb_reverse(POSE_PORT, VIDEO_PORT)
             continue
         except OSError:
             break
