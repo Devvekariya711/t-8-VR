@@ -37,6 +37,9 @@ class TelemetrySample:
     dec_ms: float = 0.0
     draw_ms: float = 0.0
     jitter_ms: float = 0.0
+    pc_gpu_c: float = 0.0
+    pc_gpu_w: float = 0.0
+    pc_gpu_mhz: float = 0.0
 
 
 def find_adb() -> str | None:
@@ -107,6 +110,39 @@ def parse_t8vr_log_line(text: str) -> tuple[float, float, float, float, float, f
     )
 
 
+def parse_nvidia_smi(text: str) -> tuple[float, float, float]:
+    """Return `(gpu_temp_c, power_w, sm_clock_mhz)` from `nvidia-smi --query-gpu=...`."""
+    for ln in text.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) >= 3:
+            try:
+                return (float(parts[0]), float(parts[1]), float(parts[2]))
+            except ValueError:
+                continue
+    return (0.0, 0.0, 0.0)
+
+
+def _query_pc_gpu(timeout: float = 1.5) -> tuple[float, float, float]:
+    """Query host NVIDIA GPU `(temp_c, power_w, clock_mhz)` for PC/phone thermal comparison."""
+    try:
+        res = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=temperature.gpu,power.draw,clocks.gr",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=NO_WINDOW,
+        )
+        if res.returncode == 0:
+            return parse_nvidia_smi(res.stdout)
+    except Exception:
+        pass
+    return (0.0, 0.0, 0.0)
+
+
 def _adb_shell(adb: str, cmd: str, timeout: float = 3.0) -> str:
     try:
         res = subprocess.run(
@@ -144,6 +180,7 @@ def collect_sample(adb: str, elapsed_s: float, label: str) -> TelemetrySample:
     level, status, bat_c, cur_ma = parse_battery_dump(bat_raw)
     t_status, ap_c, skin_c, usb_c = parse_thermal_dump(th_raw)
     disp, vid, echo_ms, dec_ms, draw_ms, jitter_ms = parse_t8vr_log_line(log_raw)
+    pc_gpu_c, pc_gpu_w, pc_gpu_mhz = _query_pc_gpu()
 
     gpu_mhz = 0.0
     m_gpu = re.search(r"(\d+)", gpu_raw)
@@ -169,6 +206,9 @@ def collect_sample(adb: str, elapsed_s: float, label: str) -> TelemetrySample:
         dec_ms=dec_ms,
         draw_ms=draw_ms,
         jitter_ms=jitter_ms,
+        pc_gpu_c=pc_gpu_c,
+        pc_gpu_w=pc_gpu_w,
+        pc_gpu_mhz=pc_gpu_mhz,
     )
 
 
@@ -179,12 +219,14 @@ def summarize_samples(samples: list[TelemetrySample]) -> str:
     echo_vals = [s.echo_ms for s in samples if s.echo_ms > 0]
     dec_vals = [s.dec_ms for s in samples if s.dec_ms > 0]
     draw_vals = [s.draw_ms for s in samples if s.draw_ms > 0]
+    pc_vals = [s.pc_gpu_c for s in samples if s.pc_gpu_c > 0]
     avg = lambda arr: (sum(arr) / len(arr)) if arr else 0.0
+    pc_str = f"PC_max={max(pc_vals):.0f}C" if pc_vals else "PC=n/a"
     return (
         f"[summary] n={len(samples)} dur={s1.elapsed_s:.0f}s label={s1.label} | "
         f"BAT {s0.bat_c:.1f}->{s1.bat_c:.1f}C ({s1.bat_c - s0.bat_c:+.1f}C) | "
         f"SKIN {s0.skin_c:.1f}->{s1.skin_c:.1f}C ({s1.skin_c - s0.skin_c:+.1f}C) | "
-        f"AP {s0.ap_c:.1f}->{s1.ap_c:.1f}C | ThStatus={s1.thermal_status} | "
+        f"AP {s0.ap_c:.1f}->{s1.ap_c:.1f}C | {pc_str} | ThStatus={s1.thermal_status} | "
         f"avg Echo={avg(echo_vals):.1f}ms Dec={avg(dec_vals):.1f}ms Draw={avg(draw_vals):.2f}ms"
     )
 
@@ -223,6 +265,7 @@ class ComboResult:
     avg_dec_ms: float
     avg_draw_ms: float
     avg_jit_ms: float
+    pc_gpu_max_c: float = 0.0
 
 
 def build_matrix_configs() -> list[MatrixConfig]:
@@ -277,6 +320,7 @@ def summarize_combo(cfg: MatrixConfig, samples: list[TelemetrySample]) -> ComboR
         avg_dec_ms=round(avg_pos([s.dec_ms for s in steady]), 1),
         avg_draw_ms=round(avg_pos([s.draw_ms for s in steady]), 2),
         avg_jit_ms=round(avg_pos([s.jitter_ms for s in steady]), 2),
+        pc_gpu_max_c=round(max((s.pc_gpu_c for s in samples), default=0.0), 1),
     )
 
 
@@ -345,7 +389,6 @@ def run_matrix(
         f"(~{est_total_min:.1f} min total) | Wi-Fi IP={detected_ip or 'NONE'}"
     )
 
-    server_py = Path(__file__).resolve().with_name("server.py")
     all_samples: list[TelemetrySample] = []
     results: list[ComboResult] = []
     pkg_act = "com.t8vr.client/.MainActivity"
@@ -353,53 +396,23 @@ def run_matrix(
     try:
         for idx, cfg in enumerate(configs, start=1):
             print(f"\n=== [{idx}/{len(configs)}] {cfg.label} ({run_s}s) ===")
-            srv_args = [sys.executable, "-u", str(server_py), "--mode", stream_mode]
-            if stream_mode == "desktop":
-                srv_args.append("--synthetic-desktop")
-            if cfg.link == "wifi":
-                _adb_cmd(adb, ["reverse", "--remove-all"])
-                srv_args.append("--wifi")
-            else:
-                # Ensure ADB reverse ports are cleared & restored cleanly for USB run
-                _adb_cmd(adb, ["reverse", "--remove-all"])
-
-            srv_proc = subprocess.Popen(
-                srv_args,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=NO_WINDOW,
+            srv_proc = _start_benchmark_session(
+                adb=adb,
+                stream_mode=stream_mode,
+                link=cfg.link,
+                hz=cfg.hz,
+                dim_idx=cfg.dim_idx,
+                wifi_ip=detected_ip or "127.0.0.1",
+                force_stop_first=(idx == 1),
             )
             samples: list[TelemetrySample] = []
             try:
-                time.sleep(2.5)
-                _adb_cmd(adb, ["logcat", "-c"])
-                _adb_cmd(adb, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"])
-                am_args = [
-                    "shell", "am", "start",
-                    *(["-S"] if idx == 1 else []),
-                    "-n", pkg_act,
-                    "--ez", "benchmark", "true",
-                    "--ez", "use_60hz", "true" if cfg.hz == 60 else "false",
-                    "--ez", "wifi_mode", "true" if cfg.link == "wifi" else "false",
-                    "--es", "wifi_host", detected_ip if cfg.link == "wifi" else "127.0.0.1",
-                    "--ei", "dim_idx", str(cfg.dim_idx),
-                    "--ez", "auto_hide_hud", "false",
-                ]
-                _adb_cmd(adb, am_args, timeout=8.0)
-                time.sleep(3.5)
                 samples = run_profile(run_s, interval_s, cfg.label, out_csv=None)
                 all_samples.extend(samples)
                 if samples:
                     results.append(summarize_combo(cfg, samples))
             finally:
-                try:
-                    srv_proc.terminate()
-                    srv_proc.wait(timeout=3.0)
-                except Exception:
-                    try:
-                        srv_proc.kill()
-                    except Exception:
-                        pass
+                _stop_proc(srv_proc)
 
             if idx < len(configs) and cool_s > 0:
                 print(f"[cooldown] {cool_s}s pitch-black idle screen (unlocked)...")
@@ -417,10 +430,10 @@ def run_matrix(
     _write_csv(summary_path, ranked)
 
     print("\n=== RANKED MATRIX SUMMARY (coolest SKIN dT first) ===")
-    print(f"{'Combo':<20} | {'BAT dT':>7} | {'SKIN dT':>8} | {'AP max':>6} | {'GPU':>5} | {'Disp':>4} | {'Vid':>3} | {'Echo':>6} | {'Dec':>5} | {'Draw':>6} | {'Jit':>5}")
+    print(f"{'Combo':<20} | {'BAT dT':>7} | {'SKIN dT':>8} | {'AP max':>6} | {'PC max':>6} | {'GPU':>5} | {'Disp':>4} | {'Vid':>3} | {'Echo':>6} | {'Dec':>5} | {'Draw':>6} | {'Jit':>5}")
     for r in ranked:
         print(
-            f"{r.label:<20} | {r.bat_delta_c:+6.2f}C | {r.skin_delta_c:+7.2f}C | {r.ap_max_c:5.1f}C | "
+            f"{r.label:<20} | {r.bat_delta_c:+6.2f}C | {r.skin_delta_c:+7.2f}C | {r.ap_max_c:5.1f}C | {r.pc_gpu_max_c:5.1f}C | "
             f"{r.avg_gpu_mhz:4.0f}M | {r.avg_disp_fps:4.0f} | {r.avg_vid_fps:3.0f} | {r.avg_echo_ms:5.1f}m | "
             f"{r.avg_dec_ms:4.1f}m | {r.avg_draw_ms:5.2f}m | {r.avg_jit_ms:4.1f}m"
         )
@@ -430,6 +443,66 @@ def run_matrix(
     return ranked
 
 
+def _start_benchmark_session(
+    adb: str,
+    stream_mode: str,
+    link: str,
+    hz: int,
+    dim_idx: int,
+    wifi_ip: str = "127.0.0.1",
+    force_stop_first: bool = True,
+) -> subprocess.Popen[bytes]:
+    """Start `server.py` and launch Android `MainActivity` in locked benchmark settings."""
+    server_py = Path(__file__).resolve().with_name("server.py")
+    bitrate = "30" if (hz == 120 and link == "usb") else ("24" if link == "usb" else "10")
+    srv_args = [
+        sys.executable, "-u", str(server_py),
+        "--mode", stream_mode,
+        "--fps", str(hz),
+        "--bitrate", bitrate,
+    ]
+    if stream_mode == "desktop":
+        srv_args.append("--synthetic-desktop")
+    _adb_cmd(adb, ["reverse", "--remove-all"])
+    if link == "wifi":
+        srv_args.append("--wifi")
+
+    srv_proc = subprocess.Popen(
+        srv_args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=NO_WINDOW,
+    )
+    time.sleep(2.5)
+    _adb_cmd(adb, ["logcat", "-c"])
+    _adb_cmd(adb, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"])
+    am_args = [
+        "shell", "am", "start",
+        *(["-S"] if force_stop_first else []),
+        "-n", "com.t8vr.client/.MainActivity",
+        "--ez", "benchmark", "true",
+        "--ez", "use_60hz", "true" if hz == 60 else "false",
+        "--ez", "wifi_mode", "true" if link == "wifi" else "false",
+        "--es", "wifi_host", wifi_ip if link == "wifi" else "127.0.0.1",
+        "--ei", "dim_idx", str(dim_idx),
+        "--ez", "auto_hide_hud", "false",
+    ]
+    _adb_cmd(adb, am_args, timeout=8.0)
+    time.sleep(3.5)
+    return srv_proc
+
+
+def _stop_proc(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=3.0)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def run_profile(duration_s: int, interval_s: int, label: str, out_csv: Path | None) -> list[TelemetrySample]:
     adb = find_adb()
     assert adb is not None
@@ -437,7 +510,7 @@ def run_profile(duration_s: int, interval_s: int, label: str, out_csv: Path | No
     t0 = time.perf_counter()
 
     print(
-        f"{'Time':>6} | {'Lvl':>3} | {'BAT':>5} | {'SKIN':>5} | {'AP':>5} | {'GPU':>5} | "
+        f"{'Time':>6} | {'Lvl':>3} | {'BAT':>5} | {'SKIN':>5} | {'AP':>5} | {'PC':>4} | {'GPU':>5} | "
         f"{'Disp':>4} | {'Vid':>3} | {'Echo':>6} | {'Dec':>5} | {'Draw':>6} | {'Jit':>5} | Th"
     )
     try:
@@ -447,7 +520,7 @@ def run_profile(duration_s: int, interval_s: int, label: str, out_csv: Path | No
             samples.append(s)
             print(
                 f"{s.elapsed_s:5.0f}s | {s.level:3d} | {s.bat_c:4.1f}C | {s.skin_c:4.1f}C | {s.ap_c:4.1f}C | "
-                f"{s.gpu_mhz:4.0f}M | {s.disp_fps:4.0f} | {s.vid_fps:3.0f} | {s.echo_ms:5.1f}m | "
+                f"{s.pc_gpu_c:3.0f}C | {s.gpu_mhz:4.0f}M | {s.disp_fps:4.0f} | {s.vid_fps:3.0f} | {s.echo_ms:5.1f}m | "
                 f"{s.dec_ms:4.1f}m | {s.draw_ms:5.2f}m | {s.jitter_ms:4.1f}m | {s.thermal_status}"
             )
             if elapsed >= duration_s:
@@ -487,6 +560,11 @@ def main() -> None:
     parser.add_argument("--interval", type=int, default=10, help="Sampling interval in seconds (default: 10)")
     parser.add_argument("--label", default="usb_60hz", help="Run label recorded in single-run CSV")
     parser.add_argument("--out", type=Path, default=None, help="Output CSV path (or filename prefix in --matrix mode)")
+    parser.add_argument("--with-server", action="store_true", help="Also start server.py + Android app for a clean single-run test")
+    parser.add_argument("--fps", type=int, choices=(60, 120), default=60, help="Refresh rate Hz when --with-server is set")
+    parser.add_argument("--link", choices=("usb", "wifi"), default="usb", help="Link mode when --with-server is set")
+    parser.add_argument("--mode", choices=("scene", "desktop", "mtp"), default="desktop", help="PC mode when --with-server is set")
+    parser.add_argument("--dim-idx", type=int, choices=(0, 1, 2), default=0, help="Dim preset (0=35%%, 1=15%%, 2=70%%) with --with-server")
     args = parser.parse_args()
     if args.matrix:
         out_base = args.out if args.out is not None else Path("e:/time-pass/t-8-VR/thermal_matrix")
@@ -500,6 +578,17 @@ def main() -> None:
             out_base=out_base,
             limit=args.limit,
         )
+    elif args.with_server:
+        adb = find_adb()
+        assert adb is not None
+        addrs = get_local_ipv4_addrs()
+        wip = args.wifi_ip or (addrs[0][0] if addrs else "127.0.0.1")
+        srv = _start_benchmark_session(adb, args.mode, args.link, args.fps, args.dim_idx, wifi_ip=wip, force_stop_first=True)
+        try:
+            run_profile(args.duration, args.interval, args.label, args.out)
+        finally:
+            _stop_proc(srv)
+            _adb_cmd(adb, ["shell", "am", "force-stop", "com.t8vr.client"])
     else:
         run_profile(args.duration, args.interval, args.label, args.out)
 

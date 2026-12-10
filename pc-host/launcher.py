@@ -28,7 +28,7 @@ class LauncherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("t-8-VR Launcher")
-        self.root.geometry("500x330")
+        self.root.geometry("500x365")
         self.root.resizable(False, False)
         self.root.configure(bg="#0E141C")
 
@@ -37,6 +37,7 @@ class LauncherApp:
 
         self.link_var = tk.StringVar(value="usb")
         self.mode_var = tk.StringVar(value="desktop")
+        self.profile_var = tk.StringVar(value="cool60")
         self.gaze_var = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value="Starting USB Desktop Cinema...")
         self.detail_var = tk.StringVar(value="Phone: checking USB...")
@@ -74,7 +75,7 @@ class LauncherApp:
         mf = tk.Frame(self.root, bg=bg, padx=16, pady=4)
         mf.pack(fill="x")
         tk.Label(mf, text="VR Mode:", font=("Segoe UI", 9, "bold"), bg=bg, fg=muted, width=10, anchor="w").pack(side="left")
-        for label, val in (("Desktop", "desktop"), ("Media", "media"), ("SteamVR", "steamvr"), ("3D Room", "scene")):
+        for label, val in (("Desktop", "desktop"), ("Media", "media"), ("SteamVR", "steamvr"), ("MTP Test", "mtp"), ("3D Room", "scene")):
             tk.Radiobutton(
                 mf,
                 text=label,
@@ -84,6 +85,29 @@ class LauncherApp:
                 indicatoron=False,
                 bg="#1C2938",
                 selectcolor="#1565C0",
+                fg=fg,
+                activebackground="#23374D",
+                activeforeground=fg,
+                relief="flat",
+                padx=8,
+                pady=4,
+                font=("Segoe UI", 9),
+            ).pack(side="left", padx=2)
+
+        # Refresh profile selector (Cool 60Hz vs Smooth 120Hz)
+        pf = tk.Frame(self.root, bg=bg, padx=16, pady=4)
+        pf.pack(fill="x")
+        tk.Label(pf, text="Refresh:", font=("Segoe UI", 9, "bold"), bg=bg, fg=muted, width=10, anchor="w").pack(side="left")
+        for label, val in (("60Hz Cool (Default)", "cool60"), ("120Hz Smooth (Warm)", "smooth120")):
+            tk.Radiobutton(
+                pf,
+                text=label,
+                variable=self.profile_var,
+                value=val,
+                command=self.restart_stream,
+                indicatoron=False,
+                bg="#1C2938",
+                selectcolor="#4A148C",
                 fg=fg,
                 activebackground="#23374D",
                 activeforeground=fg,
@@ -200,8 +224,14 @@ class LauncherApp:
                 if "\tdevice" not in devs.stdout:
                     self.log_q.put("DETAIL:No USB phone detected (open t8-VR on phone or check USB cable).")
                     return
+                use_60 = "true" if self.profile_var.get() == "cool60" else "false"
                 subprocess.run([adb, "shell", "input", "keyevent", "KEYCODE_WAKEUP"], capture_output=True, timeout=3, creationflags=NO_WINDOW)
-                subprocess.run([adb, "shell", "am", "start", "-n", "com.t8vr.client/.MainActivity"], capture_output=True, timeout=5, creationflags=NO_WINDOW)
+                subprocess.run(
+                    [adb, "shell", "am", "start", "-n", "com.t8vr.client/.MainActivity", "--ez", "use_60hz", use_60],
+                    capture_output=True,
+                    timeout=5,
+                    creationflags=NO_WINDOW,
+                )
                 self.log_q.put("DETAIL:Phone app launched cleanly.")
             except Exception as exc:
                 self.log_q.put(f"DETAIL:Phone launch note: {exc}")
@@ -213,11 +243,14 @@ class LauncherApp:
             return
         py = str(VENV_PYTHON if VENV_PYTHON.is_file() else sys.executable)
         mode = self.mode_var.get()
-        cmd = [py, "-u", str(SERVER_PY), "--mode", mode]
+        is_120 = self.profile_var.get() == "smooth120"
+        cmd = [py, "-u", str(SERVER_PY), "--mode", mode, "--fps", "120" if is_120 else "60"]
         if mode == "media" and self.media_path:
             cmd.extend(["--input", self.media_path])
         if self.link_var.get() == "wifi":
             cmd.append("--wifi")
+        elif is_120:
+            cmd.extend(["--bitrate", "30"])
         if not self.gaze_var.get():
             cmd.append("--no-gaze")
 

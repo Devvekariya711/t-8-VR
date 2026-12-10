@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import json
 import mmap
@@ -9,6 +10,7 @@ import os
 import struct
 import subprocess
 from pathlib import Path
+from typing import Any
 
 POSE_SHM_NAME = "Local\\T8VR_SteamVR_Pose"
 FRAME_SHM_NAME = "Local\\T8VR_SteamVR_Frame"
@@ -210,3 +212,68 @@ def register_steamvr_driver(
         f"Pre-registered t8vr SteamVR driver in {cfg_path}. "
         "Note: SteamVR is not installed yet — once you install Steam & SteamVR from Steam, t8vr will activate automatically.",
     )
+
+
+def check_steamvr_setup(
+    driver_dir: Path | None = None,
+    vrpath_file: Path | None = None,
+) -> dict[str, Any]:
+    """Inspect `driver_t8vr.dll` build, OpenVR registration, and live SteamVR installation."""
+    drv = (driver_dir or DEFAULT_DRIVER_DIR).resolve()
+    manifest = drv / "driver.vrdrivermanifest"
+    dll = drv / "bin" / "win64" / "driver_t8vr.dll"
+    cfg_path = vrpath_file or (Path(os.environ.get("LOCALAPPDATA", "")) / "openvr" / "openvrpaths.vrpath")
+
+    registered = False
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            ext = [str(x) for x in (data.get("external_drivers") or []) if x]
+            norm_drv = os.path.normcase(str(drv))
+            registered = any(os.path.normcase(os.path.abspath(p)) == norm_drv for p in ext)
+        except Exception:
+            registered = False
+
+    rt = find_steamvr_runtime()
+    vrserver = (rt / "bin" / "win64" / "vrserver.exe") if rt is not None else None
+    vrstartup = (rt / "bin" / "win64" / "vrstartup.exe") if rt is not None else None
+    steamvr_installed = bool(rt is not None and (vrserver.is_file() if vrserver else False))
+    ready = manifest.is_file() and dll.is_file() and registered and steamvr_installed
+    return {
+        "driver_dir": str(drv),
+        "dll_exists": dll.is_file(),
+        "manifest_exists": manifest.is_file(),
+        "vrpath_file": str(cfg_path),
+        "openvr_registered": registered,
+        "steamvr_installed": steamvr_installed,
+        "runtime_path": str(rt) if rt is not None else None,
+        "vrstartup_path": str(vrstartup) if (vrstartup and vrstartup.is_file()) else None,
+        "ready": ready,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Inspect or register the t-8-VR SteamVR virtual HMD driver.")
+    parser.add_argument("--register", action="store_true", help="Register driver_t8vr in openvrpaths.vrpath")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Print pre-flight status JSON and exit 0 if ready for live validation or 2 if SteamVR is not installed yet",
+    )
+    args = parser.parse_args()
+
+    if args.register:
+        ok, msg = register_steamvr_driver()
+        print(msg)
+        if not ok:
+            return 1
+
+    status = check_steamvr_setup()
+    print(json.dumps(status, indent=2))
+    if args.check:
+        return 0 if status["ready"] else 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

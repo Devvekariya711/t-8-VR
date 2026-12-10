@@ -82,7 +82,7 @@ Target VR comfort threshold: **< 20 ms** rotational MTP.
 | **6. `MediaCodec` (`KEY_LOW_LATENCY`)** | 7–12 ms | 7–12 ms | *(Async)* |
 | **7. Phone ATW + Barrel Warp** | — | — | **1–2 ms** *(single GLES pass)* |
 | **8. Display Scanout (120Hz / 60Hz)** | 4–12 ms | 4–12 ms | 4–8 ms *(at 120Hz)* / 8–16 ms *(at 60Hz)* |
-| **Perceived Rotational MTP** | **~30–65+ ms (spikes >80 ms)** | **~18–35 ms** | **~8–16 ms** |
+| **Perceived Rotational MTP** | **~30–65+ ms (spikes >80 ms)** | **~18–35 ms** | **~8–16 ms *(est.; see `KNOWN_LIMITS.md`)*** |
 
 > **Important Network Finding for Your PC:** Your laptop is currently connected to your router over **Wi-Fi (272 Mbps)**, not Ethernet. If both your PC and phone talk through the router over Wi-Fi, every packet crosses the wireless air twice (double airtime contention + jitter). Either use **USB (`adb reverse`)**, plug the PC into **Ethernet**, or test a **direct 5 GHz Windows Mobile Hotspot / Wi-Fi Direct** link from the Intel AX201 adapter.
 
@@ -105,7 +105,7 @@ Target VR comfort threshold: **< 20 ms** rotational MTP.
 1. **Video Codec & Resolution Sweet Spot:**
    - Codec: **HEVC (H.265) 8-bit** (or H.264 Constrained Baseline/High if decode flush jitter is lower during A/B testing). **Never AV1** (`software-only` on A35).
    - Resolution: **`2340 × 1080`** (exact native panel, fits `1,224,000` blocks/s up to **120 FPS**) or **`2560 × 1280` Side-by-Side (SBS)** (gives ~10–15% ATW overscan margin; `1,224,000` blocks/s hardware decoder limit tops out around **95 FPS**, ideal for **60 FPS stream + 120 Hz ATW**!).
-   - Bitrate: **25–35 Mbps CBR** (Zero B-frames, IDR / intra-refresh, NVENC `P1–P3` + `Ultra Low Latency` tuning + explicit VUI zero-reorder-frames signaling).
+   - Bitrate: **24.0 Mbps CBR** (USB `adb reverse` default) / **10.0 Mbps CBR** (Wi-Fi default w/ ABR; Zero B-frames, IDR / intra-refresh, NVENC `P1` + `Ultra Low Latency` + explicit VUI zero-reorder-frames).
    - Frame rate: **60 FPS** for maximum battery/thermal endurance (120Hz display refresh with 60fps video + 120fps ATW reprojection gives buttery head tracking at half the decode/encode wattage!), or **90/120 FPS** (`2340×1080`) for high-speed sim/action if thermals hold.
 2. **Android Client Efficiency:**
    - `MediaFormat.KEY_LOW_LATENCY = 1` + `KEY_OPERATING_RATE = 120` + `KEY_PRIORITY = 0`, paired with a **zero-reorder bitstream** (`max_dec_pic_buffering=1` / `0 B-frames`) since `c2.exynos` reports `feature-low-latency = 0`.
@@ -158,3 +158,10 @@ Implemented directly on RTX 4060 + PyAV + ModernGL without requiring SteamVR:
 - ✅ **OpenVR / SteamVR DirectMode Driver (`steamvr-driver/t8vr/bin/win64/driver_t8vr.dll`, `pc-host/steamvr_bridge.py`):** Built native C++ driver exposing `IServerTrackedDeviceProvider`, `IVRDisplayComponent`, `IVRDriverDirectModeComponent` (RTX 4060 Adapter LUID + D3D11 shared texture sets + `SubmitLayer`/`Present`), 60 Hz vsync/pose pacing, and a 3DoF gaze controller (`Setup_SteamVR_Driver.bat` registers into `%LOCALAPPDATA%\openvr\openvrpaths.vrpath`).
 - ✅ **Hands-Free JioDive Clicker & Gaze Mouse Control (`pc-host/gaze_input.py`, `protocol.py`, Android `NetClient.kt`/`MainActivity.kt`):** 32-byte `InputPacket` (`VRI1`), analytical curved-monitor raycast cursor reticle (`stereo_renderer.py`), Windows `SendInput` click/scroll (yielding automatically to physical mouse motion), JioDive tap-to-click / `0.5s` hold-to-recenter, and full Android Gamepad/media remote key support.
 - ✅ **1-Click Desktop Launcher (`pc-host/launcher.py`, `t-8-VR.bat`, Desktop `t-8-VR.lnk`):** Dark compact `tkinter` launcher that auto-starts USB Desktop Cinema + wakes/launches the phone app in 1 click without PowerShell.
+
+---
+
+## CHAPTER 2 — Solution Optimization & Next Phases
+Chapter 2 (Phases 6–10) and the full engineering scorecard / hardware limits were split into dedicated documents for clarity:
+- **[ROADMAP.md](ROADMAP.md)** — Forward plan, validated measurement tests, pass/fail acceptance criteria per phase, and controller/6DoF priorities.
+- **[KNOWN_LIMITS.md](KNOWN_LIMITS.md)** — Ground-truth observed metrics vs. estimates, physical hardware limits, and sidestepped scope boundaries.

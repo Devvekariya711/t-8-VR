@@ -2,24 +2,34 @@
 
 Offloads 2-eye 3D rendering to your **RTX 4060 Laptop GPU** (`NVENC` ultra-low-latency HEVC/H.264) while turning your **Samsung Galaxy A35 5G** into a cool-running **500 Hz IMU sender + hardware `MediaCodec` decoder + single-pass OpenGL ES 3.0 ATW/lens-warp viewer** over USB (`adb reverse`).
 
-See [PLAN.md](PLAN.md) for the full hardware telemetry, thermal/latency research, and roadmap.
+See:
+- [PLAN.md](PLAN.md) — Chapter 1 verified architecture & telemetry (`46.9–58.3 ms` Echo RTT, `120 Hz` vs `60 Hz` Exynos thermal data).
+- [ROADMAP.md](ROADMAP.md) — Chapter 2 Phases 6–10 (`240 fps` MTP measurement, live SteamVR validation, `CAS` sharpening, thermal governor, gaze keyboard, outside-in 6DoF).
+- [KNOWN_LIMITS.md](KNOWN_LIMITS.md) — Honest ground truth separating measured metrics, calculated estimates (`~8–16 ms` rotational MTP), and optical/thermal physical ceilings.
 
 ## Quick Start (1-Click Desktop Launcher)
 
-1. Plug your Galaxy A35 into the PC over USB (USB Debugging enabled; keep **Battery Protection → Maximum** on so battery stops charging at 80–85%).
-2. Double-click the **`t-8-VR`** shortcut on your Desktop (or [t-8-VR.bat](t-8-VR.bat)) — it opens the PC launcher, auto-starts **USB Desktop Cinema (60Hz Cool Default)**, and opens **t8-VR** on your phone automatically.
+1. Plug your Galaxy A35 into the PC over USB (USB Debugging enabled; keep **Battery Protection -> Maximum** on so battery stops charging at 80–85%).
+2. Double-click the **`t-8-VR`** Desktop shortcut (or [t-8-VR.bat](t-8-VR.bat)) — opens the PC launcher with **Refresh Profile (`60Hz Cool` @ `24.0 Mbps` default or `120Hz Smooth` @ `30.0 Mbps`)**, auto-starts **USB Desktop Cinema**, and launches **t8-VR** on your phone with matching `use_60hz`.
    - **JioDive Physical Clicker:** Short-press to **Left Click** where you look on your curved monitor (or **Play/Pause** in Media mode / **Trigger Click** in SteamVR); **hold `0.5s`** to **Recenter Yaw**.
    - **Bluetooth / USB Gamepad on Phone:** `A`/`Enter`=Click, `B`=Right-Click, `X`=Double-Click, `Y`/`Start`=Recenter, `D-Pad Up/Down`=Scroll, `D-Pad Left/Right`=Seek `-10s/+10s`, `Select`/`Menu`=SteamVR System Menu / Esc.
-3. *(Optional SteamVR Setup)* Install **Steam** and **SteamVR**, then run [Setup_SteamVR_Driver.bat](Setup_SteamVR_Driver.bat) (already pre-registered in `%LOCALAPPDATA%\openvr\openvrpaths.vrpath`) and choose **`SteamVR`** in the launcher (or `--mode steamvr`).
+3. *(SteamVR DirectMode Driver — Live Validation Ready)* Install **Steam** and **SteamVR**, then run [Setup_SteamVR_Driver.bat](Setup_SteamVR_Driver.bat) or:
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File e:\time-pass\t-8-VR\steamvr-driver\validate_live_steamvr.ps1
+   ```
+   *(Pre-registration & DX11 harness verified locally; live `vrserver.exe` run starts automatically once Steam & SteamVR are installed.)*
 
-## CLI / Advanced Modes (Optional)
+## CLI, Latency Testing & Thermal Benchmarking
 
    ```powershell
-   # Default Cool Mode: Curved PC Desktop Cinema, USB @ 60fps 24 Mbps HEVC, JioDive calibrated optics:
+   # Default Cool Mode: Curved PC Desktop Cinema, USB @ 60fps 24.0 Mbps HEVC:
    e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py
+
+   # Comfort / Motion-Clarity Test: 120fps on USB @ 30.0 Mbps HEVC:
+   e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --fps 120 --bitrate 30
    ```
 
-   Optional content & link modes:
+   Optional content, diagnostic & link modes:
    - **Virtual Desktop + OpenTrack (3D SBS games / cockpit sims):**
      ```powershell
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --stereo sbs --opentrack
@@ -28,31 +38,34 @@ See [PLAN.md](PLAN.md) for the full hardware telemetry, thermal/latency research
      ```powershell
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py "D:\videos\demo_180_sbs.mp4"
      ```
-   - **Untethered 5 GHz Wi-Fi Mode (zero USB cable):**
+   - **240 fps Slow-Motion MTP Camera Target (`--mode mtp`):**
+     ```powershell
+     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --mode mtp --fps 60
+     ```
+   - **Untethered 5 GHz Wi-Fi Mode (`10.0 Mbps`):**
      ```powershell
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --wifi
      ```
-     Then tap **`USB` → `WIFI`** on the phone bottom bar to auto-discover your PC over UDP `9946` (long-press `WIFI` to enter a PC IP manually).
-   - **SteamVR Virtual HMD / Calibration Room / Thermal Matrix:**
+     Tap **`USB` -> `WIFI`** on the phone bottom bar to auto-discover your PC over UDP `9946` (long-press `WIFI` to enter a PC IP manually).
+   - **Equal-Baseline Comfort + Dual PC/Phone Thermal Logger (`nvidia-smi` + ADB):**
      ```powershell
-     # Full SteamVR DirectMode HMD bridge (after installing SteamVR):
-     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --mode steamvr
-     # 3D test room:
-     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --mode scene
-     # Autonomous 30-min 12-combo thermal & latency benchmark:
+     # Single clean 20-min comfort run logging Phone BAT/SKIN/AP + PC RTX 4060 Temp/W/Clock:
+     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\thermal_profile.py --with-server --fps 60 --duration 1200 --label comfort_60hz --out e:\time-pass\t-8-VR\comfort_60hz.csv
+
+     # Autonomous 12-combo matrix (USB/Wi-Fi x 60/120Hz x 15/35/70% dim):
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\thermal_profile.py --matrix --total-minutes 30 --cooldown-sec 30 --out e:\time-pass\t-8-VR\thermal_matrix
      ```
 
    Live PC Console Keys:
-   - `1`: 3D Calibration Room | `2`: Virtual Curved Desktop | `3`: VR Media Player | `4`: SteamVR Bridge
+   - `1`: 3D Room | `2`: Virtual Curved Desktop | `3`: VR Media Player | `4`: SteamVR Bridge | `5`: MTP Timing Target
    - `G`: Toggle Hands-Free Gaze Clicker | `F`: Cycle stereo/projection format (`flat` / `sbs` / `ou` / `sbs_immersive` / `vr180` / `vr360` / `vr360_tb`)
    - `[` / `]`: Adjust curved screen arc (`55°–155°`)
    - `Space`: Pause / Resume media | `,` / `.`: Seek `-10s` / `+10s`
    - `R`: Recenter Yaw | `H`: Toggle OpenTrack UDP `127.0.0.1:4242`
 
 4. Open the **t8-VR** app (`com.t8vr.client`) on your Galaxy A35 and slide it into your **JioDive** headset.
-   - Runs in finalized cool defaults automatically: **USB + 60 Hz OLED (221 MHz GPU) + 35% Dim + ATW/Lens Warp + Auto-Hide HUD (5s after connecting)**.
-   - Streamlined bottom HUD (`5` buttons): **`DIM`** (`35%` / `15%` / `70%`), **`USB`/`WIFI`**, **`FIT`** (`IPD -/+`, `ZOOM -/+`, `RESET`), **`CENTER`**, **`HIDE`**.
+   - Starts in cool defaults automatically: **USB + 60 Hz OLED (`221 MHz` GPU) + 35% Dim + ATW/Lens Warp + Auto-Hide HUD (5s after connecting)**.
+   - Streamlined bottom HUD (`5` buttons): **`DIM`** (`35%` / `15%` / `70%`), **`USB`/`WIFI`**, **`FIT`** (`IPD -/+`, `ZOOM -/+`, `60Hz COOL`/`120Hz SMOOTH`, `RESET`), **`CENTER`**, **`HIDE`**.
 
 ## Development & Verification
 

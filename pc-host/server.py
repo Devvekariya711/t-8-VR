@@ -139,6 +139,9 @@ def apply_projection_layout(renderer: StereoTestRenderer, mode: str, layout: str
         renderer.content_mode = "sphere"
         renderer.sphere_mode = 3
         return
+    if mode == "mtp":
+        renderer.content_mode = "mtp"
+        return
     if layout in ("vr180", "vr360", "vr360_tb", "sbs_immersive"):
         renderer.content_mode = "sphere"
         renderer.sphere_mode = {
@@ -490,7 +493,7 @@ def _keyboard_calib_loop(
         return
 
     print(
-        "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR | [G]=Gaze [F]=Format [[/]]=Arc | "
+        "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR [5]=MTP | [G]=Gaze [F]=Format [[/]]=Arc | "
         "[Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
     )
     while not stop_ev.is_set():
@@ -505,7 +508,7 @@ def _keyboard_calib_loop(
         else:
             key = ch.decode("ascii", errors="ignore").lower()
 
-        if key in ("1", "2", "3", "4", "g", "f", "[", "]", " ", ",", ".", "h"):
+        if key in ("1", "2", "3", "4", "5", "g", "f", "[", "]", " ", ",", ".", "h"):
             if key == "h":
                 on = opentrack.toggle()
                 print(f"[opentrack] UDP {opentrack.host}:{opentrack.port} -> {'ON' if on else 'OFF'}")
@@ -523,6 +526,9 @@ def _keyboard_calib_loop(
                 elif key == "4":
                     content.mode = "steamvr"
                     print("[mode] switched to SteamVR DirectMode Bridge")
+                elif key == "5":
+                    content.mode = "mtp"
+                    print("[mode] switched to MTP 240fps Camera Timing Target")
                 elif key == "g":
                     content.gaze_enabled = not content.gaze_enabled
                     print(f"[gaze] hands-free gaze clicker -> {'ON' if content.gaze_enabled else 'OFF'}")
@@ -1036,6 +1042,8 @@ def run_server(
                         renderer.upload_bgra(mf.width, mf.height, mf.bgra_bytes)
                     last_media_seq = mf.seq
                 apply_projection_layout(renderer, "media", mf.layout)
+            elif cur_mode == "mtp":
+                apply_projection_layout(renderer, "mtp", "flat")
             else:
                 apply_projection_layout(renderer, "scene", "flat")
 
@@ -1096,7 +1104,7 @@ def resolve_cli_mode_and_input(
 def main() -> None:
     parser = argparse.ArgumentParser(description="t-8-VR PC stereo renderer and NVENC streamer")
     parser.add_argument("positional_input", nargs="*", help="Optional video file path (auto-activates --mode media)")
-    parser.add_argument("--mode", choices=("scene", "desktop", "media", "steamvr"), default=None, help="Content source (default: desktop, or media when file given)")
+    parser.add_argument("--mode", choices=("scene", "desktop", "media", "steamvr", "mtp"), default=None, help="Content source (default: desktop, or media when file given)")
     parser.add_argument("--input", nargs="+", default=None, help="Video file/URL for --mode media (omit for built-in stereo VR180 demo)")
     parser.add_argument("--stereo", default="auto", help="Stereo/projection layout: auto, flat, sbs, ou, sbs_immersive, vr180, vr360, vr360_tb")
     parser.add_argument("--window", default=None, help="Optional window title filter for --mode desktop")

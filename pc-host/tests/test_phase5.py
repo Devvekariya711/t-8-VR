@@ -35,9 +35,11 @@ from steamvr_bridge import (  # noqa: E402
     SV_BTN_SYSTEM,
     SV_BTN_TRIGGER,
     SteamVRBridge,
+    check_steamvr_setup,
     register_steamvr_driver,
 )
 from stereo_renderer import StereoTestRenderer  # noqa: E402
+from thermal_profile import parse_nvidia_smi  # noqa: E402
 
 
 class _MockInputBackend:
@@ -214,10 +216,69 @@ def test_launcher_gui_constructs_cleanly(monkeypatch) -> None:
         root.update_idletasks()
         assert app.mode_var.get() == "desktop"
         assert app.link_var.get() == "usb"
+        assert app.profile_var.get() == "cool60"
         assert app.gaze_var.get() is True
+        app.profile_var.set("smooth120")
+        app.mode_var.set("mtp")
+        assert app.profile_var.get() == "smooth120"
+        assert app.mode_var.get() == "mtp"
         app.on_close()
     finally:
         try:
             root.destroy()
         except Exception:
             pass
+
+
+def test_mtp_mode_render_and_parity_toggle() -> None:
+    renderer = StereoTestRenderer(width=1280, height=720, fov_y_deg=110.0)
+    try:
+        apply_projection_layout(renderer, "mtp", "flat")
+        assert renderer.content_mode == "mtp"
+        y0 = np.empty((720, 1280), dtype=np.uint8)
+        uv0 = np.empty((360, 1280), dtype=np.uint8)
+        y1 = np.empty((720, 1280), dtype=np.uint8)
+        uv1 = np.empty((360, 1280), dtype=np.uint8)
+        y_rot = np.empty((720, 1280), dtype=np.uint8)
+        uv_rot = np.empty((360, 1280), dtype=np.uint8)
+
+        renderer.render_nv12((1.0, 0.0, 0.0, 0.0), 0.0, y0, uv0)
+        renderer.render_nv12((1.0, 0.0, 0.0, 0.0), 0.0, y1, uv1)
+        # Yaw 35 degrees left -> world-locked center bar shifts off eye center
+        ang = math.radians(35.0) * 0.5
+        renderer.render_nv12((math.cos(ang), 0.0, math.sin(ang), 0.0), 0.0, y_rot, uv_rot)
+
+        assert int(y0.max()) > 200 and int(y0.min()) < 30
+        assert int(np.abs(y0.astype(np.int32) - y1.astype(np.int32)).max()) >= 75
+        assert int(np.abs(uv0.astype(np.int32) - uv1.astype(np.int32)).max()) >= 80
+        assert int(np.abs(y1.astype(np.int32) - y_rot.astype(np.int32)).mean()) > 1
+    finally:
+        renderer.close()
+
+
+def test_nvidia_smi_parsing_and_steamvr_preflight(tmp_path: Path, monkeypatch) -> None:
+    import steamvr_bridge
+
+    assert parse_nvidia_smi("56, 14.85, 2370\n") == (56.0, 14.85, 2370.0)
+    assert parse_nvidia_smi("") == (0.0, 0.0, 0.0)
+    assert parse_nvidia_smi("Failed to initialize NVML") == (0.0, 0.0, 0.0)
+
+    vrpath = tmp_path / "openvrpaths.vrpath"
+    register_steamvr_driver(driver_dir=DEFAULT_DRIVER_DIR, vrpath_file=vrpath)
+
+    monkeypatch.setattr(steamvr_bridge, "find_steamvr_runtime", lambda: None)
+    st_missing = check_steamvr_setup(driver_dir=DEFAULT_DRIVER_DIR, vrpath_file=vrpath)
+    assert st_missing["dll_exists"] is True
+    assert st_missing["openvr_registered"] is True
+    assert st_missing["steamvr_installed"] is False
+    assert st_missing["ready"] is False
+
+    fake_rt = tmp_path / "SteamVR"
+    (fake_rt / "bin" / "win64").mkdir(parents=True)
+    (fake_rt / "bin" / "win64" / "vrserver.exe").write_bytes(b"")
+    (fake_rt / "bin" / "win64" / "vrstartup.exe").write_bytes(b"")
+    monkeypatch.setattr(steamvr_bridge, "find_steamvr_runtime", lambda: fake_rt)
+    st_ready = check_steamvr_setup(driver_dir=DEFAULT_DRIVER_DIR, vrpath_file=vrpath)
+    assert st_ready["steamvr_installed"] is True
+    assert st_ready["vrstartup_path"] is not None
+    assert st_ready["ready"] is True

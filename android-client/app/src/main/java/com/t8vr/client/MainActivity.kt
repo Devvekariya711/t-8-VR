@@ -50,6 +50,7 @@ class MainActivity : Activity() {
     private lateinit var calibValueText: TextView
     private lateinit var toastText: TextView
     private lateinit var btnLink: Button
+    private lateinit var btnRefresh: Button
     private lateinit var btnBright: Button
     private lateinit var btnCalib: Button
     private lateinit var btnRecenter: Button
@@ -115,7 +116,7 @@ class MainActivity : Activity() {
 
         val initPrefs = getSharedPreferences("t8vr_calib", MODE_PRIVATE)
         benchmarkMode = intent.getBooleanExtra("benchmark", false)
-        use60Hz = true
+        use60Hz = initPrefs.getBoolean("use_60hz", true)
         wifiMode = initPrefs.getBoolean("wifi_mode", false)
         wifiHost = initPrefs.getString("wifi_host", "") ?: ""
         autoHideHud = !benchmarkMode
@@ -260,7 +261,7 @@ class MainActivity : Activity() {
         renderer.predictEnabled = false
         renderer.gridEnabled = false
         imuTracker.smoothEnabled = true
-        use60Hz = true
+        use60Hz = prefs.getBoolean("use_60hz", true)
         wifiMode = prefs.getBoolean("wifi_mode", false)
         wifiHost = prefs.getString("wifi_host", "") ?: ""
         autoHideHud = !benchmarkMode
@@ -277,6 +278,7 @@ class MainActivity : Activity() {
             .putFloat("ca_offset", renderer.caOffset)
             .putFloat("render_fov_deg", renderer.renderFovDeg)
             .putFloat("view_fov_deg", renderer.viewFovDeg)
+            .putBoolean("use_60hz", use60Hz)
             .putBoolean("wifi_mode", wifiMode)
             .putString("wifi_host", wifiHost)
             .putInt("dim_idx", dimIdx)
@@ -376,17 +378,38 @@ class MainActivity : Activity() {
         row1.addView(makeToggleButton("IPD +") { adjustIpd(+0.5f) })
         row1.addView(makeToggleButton("ZOOM -") { adjustZoom(-0.02f) })
         row1.addView(makeToggleButton("ZOOM +") { adjustZoom(+0.02f) })
-        row1.addView(makeToggleButton("RESET") {
+        calibDrawer.addView(row1)
+
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = 8 }
+        }
+        btnRefresh = makeToggleButton(if (use60Hz) "60Hz COOL" else "120Hz SMOOTH") {
+            use60Hz = !use60Hz
+            applyDisplayRefreshRate(use60Hz)
+            btnRefresh.text = if (use60Hz) "60Hz COOL" else "120Hz SMOOTH"
+            saveCalibration()
+            showCalibToast(if (use60Hz) "60Hz Cool Mode" else "120Hz Smooth Mode")
+        }
+        row2.addView(btnRefresh)
+        row2.addView(makeToggleButton("RESET") {
             renderer.screenIpdMm = 71.5f
             renderer.zoom = 0.87f
             renderer.k1 = 0.55f
             renderer.k2 = -0.04f
             renderer.caOffset = 0.012f
+            use60Hz = true
+            applyDisplayRefreshRate(true)
+            btnRefresh.text = "60Hz COOL"
             saveCalibration()
             refreshCalibText()
             showCalibToast("Reset to JioDive defaults")
         })
-        calibDrawer.addView(row1)
+        calibDrawer.addView(row2)
 
         return FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,

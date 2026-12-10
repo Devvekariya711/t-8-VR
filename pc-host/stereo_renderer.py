@@ -283,6 +283,44 @@ void main() {
 }
 """
 
+MTP_FRAG = """
+#version 330 core
+uniform mat3 u_head_rot;
+uniform vec2 u_tan_half;
+uniform float u_time_s;
+uniform int u_frame_parity;
+in vec2 v_ndc;
+out vec4 frag_color;
+
+void main() {
+    // High-contrast world-locked vernier bar (rotation MTP) + moving sweep bar (60Hz vs 120Hz blur)
+    vec3 local_dir = normalize(vec3(v_ndc.x * u_tan_half.x, v_ndc.y * u_tan_half.y, -1.0));
+    vec3 dir = normalize(u_head_rot * local_dir);
+    float yaw_deg = degrees(atan(dir.x, -dir.z));
+    float pitch_deg = degrees(asin(clamp(dir.y, -1.0, 1.0)));
+
+    vec3 col = vec3(0.0);
+    // Crisp stationary world-locked white vertical bar at yaw=0° (+ 15° flanking ticks)
+    if (abs(yaw_deg) < 1.2 && abs(pitch_deg) < 28.0) {
+        col = vec3(1.0);
+    } else if (abs(abs(yaw_deg) - 15.0) < 0.5 && abs(pitch_deg) < 16.0) {
+        col = vec3(0.25, 0.85, 1.0);
+    }
+
+    // Smooth horizontal sweep bar across lower field to film persistence blur at 60Hz vs 120Hz
+    float sweep_x = sin(u_time_s * 3.14159) * 0.65;
+    if (v_ndc.y < -0.25 && v_ndc.y > -0.60 && abs(v_ndc.x - sweep_x) < 0.025) {
+        col = vec3(1.0, 0.92, 0.2);
+    }
+
+    // Alternating upper corner PC frame parity marker for 240fps camera frame-counting
+    if (v_ndc.y > 0.72 && abs(v_ndc.x) > 0.72) {
+        col = (u_frame_parity == 0) ? vec3(0.0, 1.0, 0.35) : vec3(1.0, 0.15, 0.75);
+    }
+    frag_color = vec4(col, 1.0);
+}
+"""
+
 
 def _perspective_mat4(fov_y_deg: float, aspect: float, near: float, far: float) -> np.ndarray:
     f = 1.0 / math.tan(math.radians(fov_y_deg) * 0.5)
@@ -397,6 +435,7 @@ class StereoTestRenderer:
         self._media_tex_w = 0
         self._media_tex_h = 0
         self._media_swizzle = "BGRA"
+        self._mtp_frame_id = 0
         self.proj = _perspective_mat4(fov_y_deg, self.eye_w / float(height), 0.1, 100.0)
 
         self.ctx = moderngl.create_standalone_context()
@@ -420,6 +459,7 @@ class StereoTestRenderer:
         self.grid_prog = self.ctx.program(vertex_shader=GRID_VERT, fragment_shader=GRID_FRAG)
         self.cinema_prog = self.ctx.program(vertex_shader=CINEMA_VERT, fragment_shader=CINEMA_FRAG)
         self.sphere_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=SPHERE_FRAG)
+        self.mtp_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=MTP_FRAG)
 
         cube_vbo = self.ctx.buffer(_cube_mesh().tobytes())
         floor_vbo = self.ctx.buffer(_floor_mesh().tobytes())
@@ -431,6 +471,7 @@ class StereoTestRenderer:
         self.quad_uv_vao = self.ctx.vertex_array(self.uv_prog, [])
         self.quad_grid_vao = self.ctx.vertex_array(self.grid_prog, [])
         self.quad_sphere_vao = self.ctx.vertex_array(self.sphere_prog, [])
+        self.quad_mtp_vao = self.ctx.vertex_array(self.mtp_prog, [])
 
         # Lazy-allocated external media/desktop GPU textures
         self.media_bgra_tex: moderngl.Texture | None = None
@@ -612,6 +653,19 @@ class StereoTestRenderer:
         self.sphere_prog["u_proj_mode"].value = self.sphere_mode
         self.quad_sphere_vao.render(moderngl.TRIANGLES, vertices=3)
 
+    def _draw_mtp_for_eye(
+        self,
+        head_rot_col_major: tuple[float, ...],
+        t_sec: float,
+    ) -> None:
+        tan_y = math.tan(math.radians(self.fov_y_deg) * 0.5)
+        tan_x = tan_y * (self.eye_w / float(self.height))
+        self.mtp_prog["u_head_rot"].write(np.array(head_rot_col_major, dtype=np.float32).tobytes())
+        self.mtp_prog["u_tan_half"].value = (tan_x, tan_y)
+        self.mtp_prog["u_time_s"].value = float(t_sec)
+        self.mtp_prog["u_frame_parity"].value = self._mtp_frame_id & 1
+        self.quad_mtp_vao.render(moderngl.TRIANGLES, vertices=3)
+
     def _draw_grid_for_eye(self, eye_index: int) -> None:
         self.ctx.enable(moderngl.BLEND)
         self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
@@ -636,7 +690,16 @@ class StereoTestRenderer:
         clear_col = (0.015, 0.02, 0.04, 1.0) if self.content_mode == "scene" else (0.008, 0.01, 0.018, 1.0)
         self.ctx.clear(*clear_col)
 
-        if self.content_mode == "sphere":
+        if self.content_mode == "mtp":
+            self.ctx.disable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)
+            self._mtp_frame_id += 1
+            head_rot = quat_to_rot_mat3(qw, qx, qy, qz)
+            for eye_idx in (0, 1):
+                self.ctx.viewport = (eye_idx * self.eye_w, 0, self.eye_w, self.height)
+                self._draw_mtp_for_eye(head_rot, t_sec)
+                if self.show_grid:
+                    self._draw_grid_for_eye(eye_idx)
+        elif self.content_mode == "sphere":
             self.ctx.disable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)
             head_rot = quat_to_rot_mat3(qw, qx, qy, qz)
             for eye_idx in (0, 1):
