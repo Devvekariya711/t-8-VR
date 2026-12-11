@@ -50,6 +50,7 @@
   - Upgraded default stream to **`3840×1776` (`1920×1776`/eye) @ `60 fps / 60 Hz`**, **`30.0 Mbps` USB** (`16.0 Mbps` Wi-Fi), and `16x` anisotropic filtering on curved desktop mipmaps.
   - Decluttered the Launcher & Android `FIT` drawer by retiring laptop-webcam ArUco `6DoF`/`Peek` from the primary UI (kept only as hidden `--6dof` / `--peek` CLI experiments while future low-power phone-camera `6DoF` waits in the backlog).
   - Fixed cold-ADB startup (`setup_adb_reverse()` enumeration wait + `protocol fault` recovery).
+  - **Security & Robustness Fixes (`wifi_auth.py`, `driver_t8vr.cpp`, `media_player.py`, `VideoDecoder.kt`, `server.py`):** Added HMAC-SHA256 Wi-Fi Pair Code auth on both TCP ports (`9944`/`9945`) + brute-force lockout, non-blocking idle pose replacement + SteamVR `KEYBD` typing + SteamVR disconnect pose/button clear (`500 ms`), `winmm.dll` stereo movie audio + frame-accurate `+5s` forward seeking, and `VideoDecoder` overload keyframe resync.
 
 ---
 

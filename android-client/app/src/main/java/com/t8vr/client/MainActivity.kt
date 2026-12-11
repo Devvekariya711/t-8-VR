@@ -110,6 +110,7 @@ class MainActivity : Activity() {
     private var use60Hz = true
     private var wifiMode = false
     private var wifiHost = ""
+    private var wifiPin = ""
     private var casStrength = 0.55f
     private var cbMode = 0  // 0=OFF, 1=Protan, 2=Deutan, 3=Tritan
     private var initKbOpen = false
@@ -165,6 +166,7 @@ class MainActivity : Activity() {
         use60Hz = initPrefs.getBoolean("use_60hz", true)
         wifiMode = initPrefs.getBoolean("wifi_mode", false)
         wifiHost = initPrefs.getString("wifi_host", "") ?: ""
+        wifiPin = initPrefs.getString("wifi_pin", "") ?: ""
         casStrength = initPrefs.getFloat("cas_strength", 0.55f).coerceIn(0f, 1f)
         cbMode = initPrefs.getInt("cb_mode", 0).coerceIn(0, 3)
         thermalGovEnabled = initPrefs.getBoolean("thermal_gov_enabled", true)
@@ -183,6 +185,7 @@ class MainActivity : Activity() {
         val initialHost = if (wifiMode && wifiHost.isNotBlank()) wifiHost else Protocol.DEFAULT_HOST
         netClient = NetClient(
             host = initialHost,
+            pairPin = wifiPin,
             onVideoFrame = { pkt -> decoder?.submitFrame(pkt) },
             onConnectionChanged = { pConn, vConn ->
                 poseConnected = pConn
@@ -199,6 +202,12 @@ class MainActivity : Activity() {
             },
             onVideoReconnect = { decoder?.resetWaitForKeyframe() },
             onCalibrationReceived = { pkt -> applyRemoteCalibration(pkt) },
+            onAuthRequired = { rejected ->
+                uiHandler.post {
+                    showCalibToast(if (rejected) "Wrong Wi-Fi Pair Code" else "Enter PC Wi-Fi Pair Code")
+                    showManualIpDialog(authRejected = rejected)
+                }
+            },
         )
 
         renderer = VrGlRenderer(imuTracker, metaRing) { surface ->
@@ -298,6 +307,14 @@ class MainActivity : Activity() {
         if (it.hasExtra("wifi_host")) {
             wifiHost = it.getStringExtra("wifi_host") ?: wifiHost
         }
+        if (it.hasExtra("wifi_pin")) {
+            val newPin = it.getStringExtra("wifi_pin")?.trim().orEmpty()
+            if (newPin.isNotEmpty()) {
+                wifiPin = newPin
+                getSharedPreferences("t8vr_calib", MODE_PRIVATE).edit().putString("wifi_pin", wifiPin).apply()
+                if (::netClient.isInitialized) netClient.setAuthPin(wifiPin)
+            }
+        }
         if (it.hasExtra("dim_idx")) {
             dimIdx = it.getIntExtra("dim_idx", dimIdx).coerceIn(0, 2)
         }
@@ -359,6 +376,7 @@ class MainActivity : Activity() {
         use60Hz = prefs.getBoolean("use_60hz", true)
         wifiMode = prefs.getBoolean("wifi_mode", false)
         wifiHost = prefs.getString("wifi_host", "") ?: ""
+        wifiPin = prefs.getString("wifi_pin", "") ?: ""
         casStrength = prefs.getFloat("cas_strength", 0.55f).coerceIn(0f, 1f)
         cbMode = prefs.getInt("cb_mode", 0).coerceIn(0, 3)
         thermalGovEnabled = prefs.getBoolean("thermal_gov_enabled", true)
@@ -384,6 +402,7 @@ class MainActivity : Activity() {
             .putBoolean("use_60hz", use60Hz)
             .putBoolean("wifi_mode", wifiMode)
             .putString("wifi_host", wifiHost)
+            .putString("wifi_pin", wifiPin)
             .putFloat("cas_strength", casStrength)
             .putInt("cb_mode", cbMode)
             .putBoolean("thermal_gov_enabled", thermalGovEnabled)
@@ -654,30 +673,58 @@ class MainActivity : Activity() {
         }, "WifiDiscoverThread").start()
     }
 
-    private fun showManualIpDialog() {
-        val input = EditText(this).apply {
-            hint = "e.g. 10.123.251.125 or 192.168.137.1"
+    private fun showManualIpDialog(authRejected: Boolean = false) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 16, 40, 8)
+        }
+        val ipInput = EditText(this).apply {
+            hint = "PC IP (e.g. 192.168.137.1)"
             setText(wifiHost)
             inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
         }
+        val pinInput = EditText(this).apply {
+            hint = "Pair Code (shown on PC, e.g. XXXX-XXXX)"
+            setText(wifiPin)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            setSingleLine(true)
+        }
+        box.addView(ipInput)
+        box.addView(pinInput)
+        val title = if (authRejected) "Wi-Fi Pair Code Mismatch" else "PC Wi-Fi IP & Pair Code"
         AlertDialog.Builder(this)
-            .setTitle("PC Wi-Fi IP Address")
-            .setMessage("Start server.py --wifi on your PC and enter its Wi-Fi/Hotspot IP:")
-            .setView(input)
+            .setTitle(title)
+            .setMessage("Start server.py --wifi on your PC and enter its Wi-Fi IP and Pair Code:")
+            .setView(box)
             .setPositiveButton("Connect Wi-Fi") { _, _ ->
-                val ip = input.text.toString().trim()
+                val ip = ipInput.text.toString().trim()
+                val pin = pinInput.text.toString().trim()
+                if (pin.isNotEmpty()) {
+                    wifiPin = pin
+                }
                 if (ip.isNotEmpty()) {
                     wifiMode = true
                     wifiHost = ip
                     if (::btnLink.isInitialized) btnLink.text = "WIFI"
                     saveCalibration()
-                    netClient.setTargetHost(ip)
+                    netClient.setTargetHost(ip, wifiPin)
                     refreshCalibText()
                     showCalibToast("Connecting Wi-Fi: $ip")
+                } else if (pin.isNotEmpty()) {
+                    saveCalibration()
+                    netClient.setAuthPin(wifiPin)
                 }
             }
-            .setNeutralButton("Scan") { _, _ -> triggerWifiDiscovery(showPromptIfMissing = true) }
+            .setNeutralButton("Scan") { _, _ ->
+                val pin = pinInput.text.toString().trim()
+                if (pin.isNotEmpty()) {
+                    wifiPin = pin
+                    saveCalibration()
+                    netClient.setAuthPin(wifiPin)
+                }
+                triggerWifiDiscovery(showPromptIfMissing = true)
+            }
             .setNegativeButton("Cancel", null)
             .show()
     }

@@ -71,6 +71,15 @@ from steamvr_bridge import (
 from stereo_renderer import StereoTestRenderer
 from subtitles import SrtSubtitleTrack, SubtitleOverlayRasterizer, find_adjacent_srt
 from webcam_6dof import WebcamService
+from wifi_auth import (
+    AUTH_ROLE_POSE,
+    AUTH_ROLE_VIDEO,
+    AuthRateLimiter,
+    authenticate_server_conn,
+    derive_auth_key,
+    load_or_create_pair_code,
+    save_pair_code,
+)
 from wifi_discovery import WifiDiscoveryBeacon
 
 CALIB_PATH = Path(__file__).resolve().with_name("calib.json")
@@ -431,6 +440,16 @@ def handle_input_packet(
     gaze: GazeMouseController,
 ) -> None:
     """Dispatch lossless JioDive clicker / gamepad event onto active VR mode."""
+    if pkt.action == INPUT_ACTION_KEY_UNICODE:
+        gaze.send_unicode_codepoint(int(pkt.flags))
+        return
+    if pkt.action == INPUT_ACTION_KEY_VK:
+        gaze.tap_virtual_key(int(pkt.flags))
+        return
+    if pkt.action == INPUT_ACTION_DICTATE:
+        gaze.trigger_dictation()
+        return
+
     with content_lock:
         mode = content.mode
         if pkt.action == INPUT_ACTION_RECENTER:
@@ -462,11 +481,6 @@ def handle_input_packet(
                 content.sv_buttons = 0
             print(f"[keybd] in-VR gaze keyboard -> {'OPEN' if content.kb_active else 'CLOSED'}")
             return
-        kb_open = content.kb_active
-        if pkt.action in (INPUT_ACTION_KEY_UNICODE, INPUT_ACTION_KEY_VK, INPUT_ACTION_DICTATE):
-            kb_open = True
-        else:
-            kb_open = False
         if pkt.action == INPUT_ACTION_MEDIA_SEEK:
             if mode == "media":
                 content.seek_delta_sec += pkt.arg0
@@ -486,16 +500,6 @@ def handle_input_packet(
                 content.sv_button_until = time.perf_counter() + 0.12
             return
 
-    if pkt.action == INPUT_ACTION_KEY_UNICODE:
-        gaze.send_unicode_codepoint(int(pkt.flags))
-        return
-    if pkt.action == INPUT_ACTION_KEY_VK:
-        gaze.tap_virtual_key(int(pkt.flags))
-        return
-    if pkt.action == INPUT_ACTION_DICTATE:
-        gaze.trigger_dictation()
-        return
-
     with content_lock:
         suppress_mouse = content.kb_active
     if suppress_mouse:
@@ -514,6 +518,142 @@ def handle_input_packet(
         gaze.tap_escape()
 
 
+def _serve_pose_connection(
+    conn: socket.socket,
+    addr: tuple[str, int] | tuple[str, ...],
+    pose_lock: threading.Lock,
+    pose: PoseState,
+    pose_sock_holder: dict[str, socket.socket | None],
+    calib_lock: threading.Lock,
+    calib: CalibState,
+    content_lock: threading.Lock,
+    content: ContentState,
+    gaze: GazeMouseController,
+    steamvr: SteamVRBridge,
+    opentrack: OpenTrackSender,
+    stop_ev: threading.Event,
+    idle_timeout_s: float = 10.0,
+) -> None:
+    print(f"[pose] client connected from {addr}")
+    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    conn.settimeout(1.0)
+    with calib_lock:
+        old = pose_sock_holder["sock"]
+        pose_sock_holder["sock"] = conn
+        init_pkt = CalibrationPacket(
+            seq=calib.seq,
+            screen_ipd_mm=calib.screen_ipd_mm,
+            zoom=calib.zoom,
+            k1=calib.k1,
+            k2=calib.k2,
+            cam_ipd_mm=calib.cam_ipd_mm,
+            render_fov_deg=calib.render_fov_deg,
+            view_fov_deg=calib.view_fov_deg,
+            ca_offset=calib.ca_offset,
+            action_flags=calib.build_action_flags(0),
+        ).pack()
+    if old is not None and old is not conn:
+        try:
+            old.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            old.close()
+        except OSError:
+            pass
+    try:
+        conn.sendall(init_pkt)
+    except OSError:
+        pass
+
+    buf = bytearray()
+    pkt_size = POSE_STRUCT.size
+    assert pkt_size == INPUT_STRUCT.size
+    last_rx = time.monotonic()
+    try:
+        while not stop_ev.is_set():
+            try:
+                chunk = conn.recv(4096)
+            except TimeoutError:
+                if (time.monotonic() - last_rx) >= idle_timeout_s:
+                    print(f"[pose] idle client {addr} timed out after {idle_timeout_s:.1f}s")
+                    break
+                continue
+            if not chunk:
+                break
+            last_rx = time.monotonic()
+            buf.extend(chunk)
+            full_count = len(buf) // pkt_size
+            if full_count == 0:
+                continue
+
+            latest_pose: PosePacket | None = None
+            pose_pkts = 0
+            for idx in range(full_count):
+                off = idx * pkt_size
+                magic = struct.unpack_from("<I", buf, off)[0]
+                raw_pkt = bytes(buf[off : off + pkt_size])
+                if magic == INPUT_MAGIC:
+                    handle_input_packet(InputPacket.unpack(raw_pkt), content_lock, content, gaze)
+                elif magic == POSE_MAGIC:
+                    latest_pose = PosePacket.unpack(raw_pkt)
+                    pose_pkts += 1
+            del buf[: full_count * pkt_size]
+
+            if latest_pose is not None:
+                qw, qx, qy, qz = quat_normalize(
+                    latest_pose.qw, latest_pose.qx, latest_pose.qy, latest_pose.qz
+                )
+                with pose_lock:
+                    pose.seq_id = latest_pose.seq_id
+                    pose.client_ts_ns = latest_pose.client_ts_ns
+                    pose.qw, pose.qx, pose.qy, pose.qz = qw, qx, qy, qz
+                    pose.packets_received += pose_pkts
+                with content_lock:
+                    now = time.perf_counter()
+                    if content.sv_button_until > 0.0 and now >= content.sv_button_until:
+                        content.sv_buttons = 0
+                        content.sv_button_until = 0.0
+                    sv_btn = content.sv_buttons
+                    sv_rec = content.sv_recenter_seq
+                    px, py, pz = content.pos_x, content.pos_y, content.pos_z
+                    has_6 = content.has_6dof
+                opentrack.send_quat(qw, qx, qy, qz, pos_x_m=px, pos_y_m=py, pos_z_m=pz)
+                with calib_lock:
+                    ipd_m = calib.cam_ipd_mm * 0.001
+                steamvr.write_pose(
+                    qw, qx, qy, qz,
+                    buttons=sv_btn,
+                    recenter_seq=sv_rec,
+                    ipd_m=ipd_m,
+                    px=px, py=py, pz=pz,
+                    has_6dof=has_6,
+                )
+    except Exception as exc:
+        print(f"[pose] client disconnected ({exc})")
+    finally:
+        was_current = False
+        with calib_lock:
+            if pose_sock_holder["sock"] is conn:
+                pose_sock_holder["sock"] = None
+                was_current = True
+                ipd_m = calib.cam_ipd_mm * 0.001
+        if was_current:
+            with content_lock:
+                content.sv_buttons = 0
+                content.sv_button_until = 0.0
+                sv_rec = content.sv_recenter_seq
+                px, py, pz = content.pos_x, content.pos_y, content.pos_z
+                has_6 = content.has_6dof
+            with pose_lock:
+                qw, qx, qy, qz = pose.qw, pose.qx, pose.qy, pose.qz
+            steamvr.write_pose(qw, qx, qy, qz, buttons=0, recenter_seq=sv_rec, ipd_m=ipd_m, px=px, py=py, pz=pz, has_6dof=has_6)
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
 def _pose_accept_loop(
     srv: socket.socket,
     pose_lock: threading.Lock,
@@ -527,6 +667,9 @@ def _pose_accept_loop(
     steamvr: SteamVRBridge,
     opentrack: OpenTrackSender,
     stop_ev: threading.Event,
+    auth_key: bytes | None = None,
+    rate_limiter: AuthRateLimiter | None = None,
+    idle_timeout_s: float = 10.0,
 ) -> None:
     srv.settimeout(0.5)
     while not stop_ev.is_set():
@@ -536,99 +679,24 @@ def _pose_accept_loop(
             continue
         except OSError:
             break
-        print(f"[pose] client connected from {addr}")
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        conn.settimeout(1.0)
-        with calib_lock:
-            old = pose_sock_holder["sock"]
-            pose_sock_holder["sock"] = conn
-            init_pkt = CalibrationPacket(
-                seq=calib.seq,
-                screen_ipd_mm=calib.screen_ipd_mm,
-                zoom=calib.zoom,
-                k1=calib.k1,
-                k2=calib.k2,
-                cam_ipd_mm=calib.cam_ipd_mm,
-                render_fov_deg=calib.render_fov_deg,
-                view_fov_deg=calib.view_fov_deg,
-                ca_offset=calib.ca_offset,
-                action_flags=calib.build_action_flags(0),
-            ).pack()
-        if old is not None:
-            try:
-                old.close()
-            except OSError:
-                pass
-        try:
-            conn.sendall(init_pkt)
-        except OSError:
-            pass
-
-        buf = bytearray()
-        pkt_size = POSE_STRUCT.size
-        assert pkt_size == INPUT_STRUCT.size
-        try:
-            while not stop_ev.is_set():
+        if auth_key is not None:
+            remote_ip = addr[0] if isinstance(addr, tuple) and addr else ""
+            if not authenticate_server_conn(conn, auth_key, AUTH_ROLE_POSE, rate_limiter, remote_ip=remote_ip):
+                print(f"[auth] rejected unauthenticated pose/control client from {addr}")
                 try:
-                    chunk = conn.recv(4096)
-                except TimeoutError:
-                    continue
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                full_count = len(buf) // pkt_size
-                if full_count == 0:
-                    continue
-
-                latest_pose: PosePacket | None = None
-                pose_pkts = 0
-                for idx in range(full_count):
-                    off = idx * pkt_size
-                    magic = struct.unpack_from("<I", buf, off)[0]
-                    raw_pkt = bytes(buf[off : off + pkt_size])
-                    if magic == INPUT_MAGIC:
-                        handle_input_packet(InputPacket.unpack(raw_pkt), content_lock, content, gaze)
-                    elif magic == POSE_MAGIC:
-                        latest_pose = PosePacket.unpack(raw_pkt)
-                        pose_pkts += 1
-                del buf[: full_count * pkt_size]
-
-                if latest_pose is not None:
-                    qw, qx, qy, qz = quat_normalize(
-                        latest_pose.qw, latest_pose.qx, latest_pose.qy, latest_pose.qz
-                    )
-                    with pose_lock:
-                        pose.seq_id = latest_pose.seq_id
-                        pose.client_ts_ns = latest_pose.client_ts_ns
-                        pose.qw, pose.qx, pose.qy, pose.qz = qw, qx, qy, qz
-                        pose.packets_received += pose_pkts
-                    with content_lock:
-                        now = time.perf_counter()
-                        if content.sv_button_until > 0.0 and now >= content.sv_button_until:
-                            content.sv_buttons = 0
-                            content.sv_button_until = 0.0
-                        sv_btn = content.sv_buttons
-                        sv_rec = content.sv_recenter_seq
-                        px, py, pz = content.pos_x, content.pos_y, content.pos_z
-                        has_6 = content.has_6dof
-                    opentrack.send_quat(qw, qx, qy, qz, pos_x_m=px, pos_y_m=py, pos_z_m=pz)
-                    with calib_lock:
-                        ipd_m = calib.cam_ipd_mm * 0.001
-                    steamvr.write_pose(
-                        qw, qx, qy, qz,
-                        buttons=sv_btn,
-                        recenter_seq=sv_rec,
-                        ipd_m=ipd_m,
-                        px=px, py=py, pz=pz,
-                        has_6dof=has_6,
-                    )
-        except Exception as exc:
-            print(f"[pose] client disconnected ({exc})")
-        finally:
-            with calib_lock:
-                if pose_sock_holder["sock"] is conn:
-                    pose_sock_holder["sock"] = None
-            conn.close()
+                    conn.close()
+                except OSError:
+                    pass
+                continue
+        threading.Thread(
+            target=_serve_pose_connection,
+            args=(
+                conn, addr, pose_lock, pose, pose_sock_holder,
+                calib_lock, calib, content_lock, content,
+                gaze, steamvr, opentrack, stop_ev, idle_timeout_s,
+            ),
+            daemon=True,
+        ).start()
 
 
 def _video_accept_loop(
@@ -638,6 +706,8 @@ def _video_accept_loop(
     force_idr_ev: threading.Event,
     stop_ev: threading.Event,
     is_wifi: bool = False,
+    auth_key: bytes | None = None,
+    rate_limiter: AuthRateLimiter | None = None,
 ) -> None:
     srv.settimeout(0.5)
     adb = find_adb() if not is_wifi else None
@@ -663,6 +733,15 @@ def _video_accept_loop(
             continue
         except OSError:
             break
+        if auth_key is not None:
+            remote_ip = addr[0] if isinstance(addr, tuple) and addr else ""
+            if not authenticate_server_conn(conn, auth_key, AUTH_ROLE_VIDEO, rate_limiter, remote_ip=remote_ip):
+                print(f"[auth] rejected unauthenticated video client from {addr}")
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                continue
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         # Keep Wi-Fi SO_SNDBUF small (128 KB) so bufferbloat cannot hide 1-3s stalls before ABR triggers.
         snd_buf = 128 * 1024 if is_wifi else 2 * 1024 * 1024
@@ -889,17 +968,29 @@ def run_server(
     cam_index: int = 0,
     marker_mm: float = 36.0,
     pos_gain: float = 1.0,
+    pair_pin: str | None = None,
+    new_pair: bool = False,
 ) -> None:
     if use_adb:
         setup_adb_reverse(POSE_PORT, VIDEO_PORT)
 
     is_wifi = bind_host != "127.0.0.1"
+    auth_key: bytes | None = None
+    rate_limiter: AuthRateLimiter | None = None
     beacon: WifiDiscoveryBeacon | None = None
+    if is_wifi or pair_pin is not None:
+        if pair_pin is not None:
+            active_pin = save_pair_code(pair_pin)
+        else:
+            active_pin = load_or_create_pair_code(rotate=new_pair)
+        auth_key = derive_auth_key(active_pin)
+        rate_limiter = AuthRateLimiter()
     if is_wifi:
-        beacon = WifiDiscoveryBeacon(POSE_PORT, VIDEO_PORT, DISCOVERY_PORT)
+        beacon = WifiDiscoveryBeacon(POSE_PORT, VIDEO_PORT, DISCOVERY_PORT, auth_required=True)
         ips = beacon.start()
         ip_list = ", ".join(ips) if ips else bind_host
         print(f"[wifi] UDP discovery active on port {DISCOVERY_PORT} | Connect phone to Wi-Fi IP: {ip_list}")
+        print(f"[wifi] Pair Code: {active_pin} (both pose+control and video sockets require HMAC auth)")
         try:
             wres = subprocess.run(
                 ["netsh", "wlan", "show", "interfaces"],
@@ -1150,12 +1241,16 @@ def run_server(
 
     t_pose = threading.Thread(
         target=_pose_accept_loop,
-        args=(pose_srv, pose_lock, pose, pose_sock_holder, calib_lock, calib, content_lock, content, gaze, steamvr, opentrack, stop_ev),
+        args=(
+            pose_srv, pose_lock, pose, pose_sock_holder, calib_lock, calib,
+            content_lock, content, gaze, steamvr, opentrack, stop_ev,
+            auth_key, rate_limiter,
+        ),
         daemon=True,
     )
     t_video = threading.Thread(
         target=_video_accept_loop,
-        args=(video_srv, client_lock, client_holder, force_idr_ev, stop_ev, is_wifi),
+        args=(video_srv, client_lock, client_holder, force_idr_ev, stop_ev, is_wifi, auth_key, rate_limiter),
         daemon=True,
     )
     t_enc = threading.Thread(target=_encode_send_loop, daemon=True)
@@ -1496,6 +1591,8 @@ def main() -> None:
     parser.add_argument("--synthetic-desktop", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--opentrack-host", default="127.0.0.1", help=argparse.SUPPRESS)
     parser.add_argument("--opentrack-port", type=int, default=4242, help=argparse.SUPPRESS)
+    parser.add_argument("--pin", default=None, help="Set custom Wi-Fi pairing code (e.g. ABCD-1234)")
+    parser.add_argument("--new-pair", action="store_true", help="Rotate Wi-Fi pairing code on startup")
     args = parser.parse_args()
 
     resolved_mode, media_input = resolve_cli_mode_and_input(args.mode, args.input, args.positional_input)
@@ -1539,6 +1636,8 @@ def main() -> None:
         cam_index=args.cam_index,
         marker_mm=args.marker_mm,
         pos_gain=args.pos_gain,
+        pair_pin=args.pin,
+        new_pair=args.new_pair,
     )
 
 

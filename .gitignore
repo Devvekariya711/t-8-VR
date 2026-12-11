@@ -26,7 +26,8 @@ steamvr-driver/t8vr/bin/
 *.exe
 *.dll
 
-# Scratch / OS files
+# Scratch / OS / local pairing secrets
+pc-host/wifi_pair.json
 Thumbs.db
 .DS_Store
 scratch_*.csv

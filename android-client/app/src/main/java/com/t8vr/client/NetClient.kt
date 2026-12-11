@@ -13,15 +13,20 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
 
 class NetClient(
     host: String = Protocol.DEFAULT_HOST,
+    pairPin: String = "",
     private val onVideoFrame: (VideoFramePacket) -> Unit,
     private val onConnectionChanged: (poseConnected: Boolean, videoConnected: Boolean) -> Unit,
     private val onVideoReconnect: () -> Unit,
     private val onCalibrationReceived: (CalibrationPacket) -> Unit,
+    private val onAuthRequired: ((rejected: Boolean) -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(false)
     private var poseThread: Thread? = null
@@ -29,6 +34,9 @@ class NetClient(
 
     @Volatile var targetHost: String = host
         private set
+    @Volatile var authPin: String = pairPin
+        private set
+    @Volatile private var authPromptSent = false
     @Volatile private var activePoseSock: Socket? = null
     @Volatile private var activeVideoSock: Socket? = null
 
@@ -74,12 +82,89 @@ class NetClient(
         videoConnected = false
     }
 
-    fun setTargetHost(newHost: String) {
+    fun setTargetHost(newHost: String, newPin: String? = null) {
         val clean = newHost.trim().ifEmpty { Protocol.DEFAULT_HOST }
-        if (clean == targetHost) return
+        val pinChanged = newPin != null && normalizePin(newPin) != normalizePin(authPin)
+        if (newPin != null) {
+            authPin = newPin.trim()
+            authPromptSent = false
+        }
+        if (clean == targetHost && !pinChanged) return
         targetHost = clean
+        authPromptSent = false
         jitterMs = 0f
         closeActiveSockets()
+    }
+
+    fun setAuthPin(newPin: String) {
+        val clean = newPin.trim()
+        if (normalizePin(clean) == normalizePin(authPin)) return
+        authPin = clean
+        authPromptSent = false
+        if (targetHost != Protocol.DEFAULT_HOST) {
+            closeActiveSockets()
+        }
+    }
+
+    private fun normalizePin(raw: String): String =
+        raw.trim().uppercase().filter { it.isLetterOrDigit() }
+
+    private fun performClientAuth(sock: Socket, role: Int): Boolean {
+        if (targetHost == Protocol.DEFAULT_HOST) return true
+        val norm = normalizePin(authPin)
+        if (norm.isEmpty()) {
+            if (!authPromptSent) {
+                authPromptSent = true
+                onAuthRequired?.invoke(false)
+            }
+            return false
+        }
+        val prevTimeout = sock.soTimeout
+        return try {
+            sock.soTimeout = 3000
+            val dis = DataInputStream(sock.getInputStream())
+            val out = sock.getOutputStream()
+            val chal = ByteArray(Protocol.AUTH_CHALLENGE_BYTES)
+            dis.readFully(chal)
+            val cBuf = ByteBuffer.wrap(chal).order(ByteOrder.LITTLE_ENDIAN)
+            if (cBuf.int != Protocol.AUTH_CHALLENGE_MAGIC) return false
+            cBuf.int // version
+            val nonce = ByteArray(16)
+            cBuf.get(nonce)
+
+            val keyBytes = MessageDigest.getInstance("SHA-256")
+                .digest("t8vr-pair-v1:$norm".toByteArray(Charsets.UTF_8))
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(keyBytes, "HmacSHA256"))
+            mac.update("T8VR_AUTH_V1".toByteArray(Charsets.US_ASCII))
+            mac.update((role and 0xFF).toByte())
+            mac.update(nonce)
+            val digest = mac.doFinal()
+
+            val resp = ByteArray(Protocol.AUTH_RESPONSE_BYTES)
+            val rBuf = ByteBuffer.wrap(resp).order(ByteOrder.LITTLE_ENDIAN)
+            rBuf.putInt(Protocol.AUTH_RESPONSE_MAGIC)
+            rBuf.put(digest, 0, 32)
+            out.write(resp)
+            out.flush()
+
+            val resBytes = ByteArray(Protocol.AUTH_RESULT_BYTES)
+            dis.readFully(resBytes)
+            val resBuf = ByteBuffer.wrap(resBytes).order(ByteOrder.LITTLE_ENDIAN)
+            val ok = resBuf.int == Protocol.AUTH_RESULT_MAGIC && resBuf.int == 1
+            if (!ok && !authPromptSent) {
+                authPromptSent = true
+                onAuthRequired?.invoke(true)
+            }
+            ok
+        } catch (_: Exception) {
+            false
+        } finally {
+            try {
+                sock.soTimeout = prevTimeout
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun closeActiveSockets() {
@@ -131,6 +216,9 @@ class NetClient(
                 sock.tcpNoDelay = true
                 sock.connect(InetSocketAddress(targetHost, Protocol.POSE_PORT), 1000)
                 activePoseSock = sock
+                if (!performClientAuth(sock, Protocol.AUTH_ROLE_POSE)) {
+                    throw IOException("Pose auth failed")
+                }
                 poseConnected = true
                 onConnectionChanged(poseConnected, videoConnected)
                 val activeSock = sock
@@ -225,6 +313,9 @@ class NetClient(
                 sock.soTimeout = if (targetHost == Protocol.DEFAULT_HOST) 3000 else 2000
                 sock.connect(InetSocketAddress(targetHost, Protocol.VIDEO_PORT), 1000)
                 activeVideoSock = sock
+                if (!performClientAuth(sock, Protocol.AUTH_ROLE_VIDEO)) {
+                    throw IOException("Video auth failed")
+                }
                 onVideoReconnect()
 
                 val dis = DataInputStream(sock.getInputStream())

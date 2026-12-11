@@ -260,17 +260,8 @@ public:
     }
 
     vr::DriverPose_t GetPose() override {
-        vr::DriverPose_t pose{};
-        pose.qWorldFromDriverRotation = {1.0, 0.0, 0.0, 0.0};
-        pose.qDriverFromHeadRotation = {1.0, 0.0, 0.0, 0.0};
-        pose.vecPosition[1] = 1.60;
-        pose.qRotation = {1.0, 0.0, 0.0, 0.0};
-        pose.result = vr::TrackingResult_Running_OK;
-        pose.poseIsValid = true;
-        pose.deviceIsConnected = true;
-        pose.shouldApplyHeadModel = true;
-        pose.willDriftInYaw = false;
-        return pose;
+        std::lock_guard<std::mutex> lk(poseMu_);
+        return latestPose_;
     }
 
     // IVRDisplayComponent
@@ -574,12 +565,30 @@ private:
         auto nextVsync = std::chrono::steady_clock::now();
         const auto period = std::chrono::microseconds(
             static_cast<int64_t>(1'000'000.0 / std::max(30.0f, displayHz_)));
+        constexpr auto kStaleTimeout = std::chrono::milliseconds(500);
 
         T8VRSteamVRPoseShm shmPose{};
         while (running_.load()) {
+            const auto now = std::chrono::steady_clock::now();
             const bool hasPose = GlobalIpc().ReadPose(shmPose);
-            vr::DriverPose_t pose = GetPose();
-            if (hasPose) {
+            if (hasPose && shmPose.seq != 0u && (!seenPoseUpdate_ || shmPose.seq != lastSeq_)) {
+                lastSeq_ = shmPose.seq;
+                seenPoseUpdate_ = true;
+                lastUpdateTime_ = now;
+            }
+            const bool poseFresh = hasPose && seenPoseUpdate_ && ((now - lastUpdateTime_) <= kStaleTimeout);
+
+            vr::DriverPose_t pose{};
+            pose.qWorldFromDriverRotation = {1.0, 0.0, 0.0, 0.0};
+            pose.qDriverFromHeadRotation = {1.0, 0.0, 0.0, 0.0};
+            pose.vecPosition[1] = 1.60;
+            pose.qRotation = {1.0, 0.0, 0.0, 0.0};
+            pose.shouldApplyHeadModel = true;
+            pose.willDriftInYaw = false;
+            pose.deviceIsConnected = true;
+            if (poseFresh) {
+                pose.result = vr::TrackingResult_Running_OK;
+                pose.poseIsValid = true;
                 pose.qRotation = {
                     static_cast<double>(shmPose.qw),
                     static_cast<double>(shmPose.qx),
@@ -591,21 +600,27 @@ private:
                     pose.vecPosition[1] += static_cast<double>(shmPose.py);
                     pose.vecPosition[2] += static_cast<double>(shmPose.pz);
                 }
+            } else {
+                pose.result = seenPoseUpdate_ ? vr::TrackingResult_Calibrating_OutOfRange : vr::TrackingResult_Uninitialized;
+                pose.poseIsValid = false;
+            }
+            {
+                std::lock_guard<std::mutex> lk(poseMu_);
+                latestPose_ = pose;
             }
             if (objectId_ != vr::k_unTrackedDeviceIndexInvalid && vr::VRServerDriverHost()) {
                 vr::VRServerDriverHost()->TrackedDevicePoseUpdated(objectId_, pose, sizeof(pose));
             }
             if (vr::VRDriverInput()) {
                 if (proxHandle_) {
-                    vr::VRDriverInput()->UpdateBooleanComponent(proxHandle_, hasPose && shmPose.seq > 0, 0.0);
+                    vr::VRDriverInput()->UpdateBooleanComponent(proxHandle_, poseFresh, 0.0);
                 }
                 if (sysClickHandle_) {
                     vr::VRDriverInput()->UpdateBooleanComponent(
-                        sysClickHandle_, hasPose && ((shmPose.buttons & T8VR_SV_BTN_SYSTEM) != 0u), 0.0);
+                        sysClickHandle_, poseFresh && ((shmPose.buttons & T8VR_SV_BTN_SYSTEM) != 0u), 0.0);
                 }
             }
 
-            const auto now = std::chrono::steady_clock::now();
             if (now >= nextVsync) {
                 if (vr::VRServerDriverHost()) {
                     vr::VRServerDriverHost()->VsyncEvent(0.0);
@@ -626,6 +641,12 @@ private:
 
     vr::VRInputComponentHandle_t proxHandle_ = 0;
     vr::VRInputComponentHandle_t sysClickHandle_ = 0;
+
+    std::mutex poseMu_;
+    vr::DriverPose_t latestPose_{};
+    uint32_t lastSeq_ = 0u;
+    bool seenPoseUpdate_ = false;
+    std::chrono::steady_clock::time_point lastUpdateTime_{};
 
     std::atomic<bool> running_{false};
     std::thread worker_;
@@ -683,6 +704,23 @@ public:
     void DebugRequest(const char*, char* buf, uint32_t sz) override { if (buf && sz) buf[0] = '\0'; }
 
     vr::DriverPose_t GetPose() override {
+        std::lock_guard<std::mutex> lk(poseMu_);
+        return latestPose_;
+    }
+
+    void RunFrameUpdate() {
+        if (objectId_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        constexpr auto kStaleTimeout = std::chrono::milliseconds(500);
+        const auto now = std::chrono::steady_clock::now();
+        T8VRSteamVRPoseShm shm{};
+        const bool ok = GlobalIpc().ReadPose(shm);
+        if (ok && shm.seq != 0u && (!seenPoseUpdate_ || shm.seq != lastSeq_)) {
+            lastSeq_ = shm.seq;
+            seenPoseUpdate_ = true;
+            lastUpdateTime_ = now;
+        }
+        const bool poseFresh = ok && seenPoseUpdate_ && ((now - lastUpdateTime_) <= kStaleTimeout);
+
         vr::DriverPose_t p{};
         p.qWorldFromDriverRotation = {1.0, 0.0, 0.0, 0.0};
         p.qDriverFromHeadRotation = {1.0, 0.0, 0.0, 0.0};
@@ -690,19 +728,10 @@ public:
         p.vecPosition[0] = 0.08;
         p.vecPosition[1] = 1.42;
         p.vecPosition[2] = -0.35;
-        p.result = vr::TrackingResult_Running_OK;
-        p.poseIsValid = true;
-        p.deviceIsConnected = true;
-        return p;
-    }
-
-    void RunFrameUpdate() {
-        if (objectId_ == vr::k_unTrackedDeviceIndexInvalid) return;
-        T8VRSteamVRPoseShm shm{};
-        const bool ok = GlobalIpc().ReadPose(shm);
-
-        vr::DriverPose_t p = GetPose();
-        if (ok) {
+        if (poseFresh) {
+            p.result = vr::TrackingResult_Running_OK;
+            p.poseIsValid = true;
+            p.deviceIsConnected = true;
             // Rotate a 35cm gaze laser offset right in front of the user's head pose
             const double w = shm.qw, x = shm.qx, y = shm.qy, z = shm.qz;
             p.qRotation = {w, x, y, z};
@@ -722,15 +751,23 @@ public:
             p.vecPosition[0] = hpx + r00 * lx + r01 * ly + r02 * lz;
             p.vecPosition[1] = 1.60 + hpy + r10 * lx + r11 * ly + r12 * lz;
             p.vecPosition[2] = hpz + r20 * lx + r21 * ly + r22 * lz;
+        } else {
+            p.result = seenPoseUpdate_ ? vr::TrackingResult_Calibrating_OutOfRange : vr::TrackingResult_Uninitialized;
+            p.poseIsValid = false;
+            p.deviceIsConnected = false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(poseMu_);
+            latestPose_ = p;
         }
         if (vr::VRServerDriverHost()) {
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(objectId_, p, sizeof(p));
         }
-        if (vr::VRDriverInput() && ok) {
-            const bool trig = (shm.buttons & T8VR_SV_BTN_TRIGGER) != 0u;
-            const bool grip = (shm.buttons & T8VR_SV_BTN_GRIP) != 0u;
-            const bool sys = (shm.buttons & T8VR_SV_BTN_SYSTEM) != 0u;
-            const bool a = (shm.buttons & T8VR_SV_BTN_A) != 0u;
+        if (vr::VRDriverInput()) {
+            const bool trig = poseFresh && ((shm.buttons & T8VR_SV_BTN_TRIGGER) != 0u);
+            const bool grip = poseFresh && ((shm.buttons & T8VR_SV_BTN_GRIP) != 0u);
+            const bool sys = poseFresh && ((shm.buttons & T8VR_SV_BTN_SYSTEM) != 0u);
+            const bool a = poseFresh && ((shm.buttons & T8VR_SV_BTN_A) != 0u);
             if (trigClick_) vr::VRDriverInput()->UpdateBooleanComponent(trigClick_, trig, 0.0);
             if (trigVal_) vr::VRDriverInput()->UpdateScalarComponent(trigVal_, trig ? 1.0f : 0.0f, 0.0);
             if (aClick_) vr::VRDriverInput()->UpdateBooleanComponent(aClick_, a || trig, 0.0);
@@ -742,6 +779,11 @@ public:
 
 private:
     uint32_t objectId_ = vr::k_unTrackedDeviceIndexInvalid;
+    std::mutex poseMu_;
+    vr::DriverPose_t latestPose_{};
+    uint32_t lastSeq_ = 0u;
+    bool seenPoseUpdate_ = false;
+    std::chrono::steady_clock::time_point lastUpdateTime_{};
     vr::VRInputComponentHandle_t trigClick_ = 0;
     vr::VRInputComponentHandle_t trigVal_ = 0;
     vr::VRInputComponentHandle_t aClick_ = 0;

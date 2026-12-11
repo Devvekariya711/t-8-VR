@@ -10,7 +10,10 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <mutex>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "openvr_driver.h"
@@ -81,16 +84,37 @@ public:
 
 class MockDriverInput : public vr::IVRDriverInput {
 public:
-    vr::EVRInputError CreateBooleanComponent(vr::PropertyContainerHandle_t, const char*, vr::VRInputComponentHandle_t* h) override {
-        if (h) *h = ++nextHandle_;
+    std::mutex mu;
+    std::unordered_map<vr::VRInputComponentHandle_t, std::string> names;
+    std::unordered_map<std::string, bool> boolStates;
+    std::unordered_map<std::string, float> scalarStates;
+
+    vr::EVRInputError CreateBooleanComponent(vr::PropertyContainerHandle_t c, const char* path, vr::VRInputComponentHandle_t* h) override {
+        std::lock_guard<std::mutex> lk(mu);
+        uint64_t id = ++nextHandle_;
+        if (path) names[id] = std::to_string(c) + ":" + path;
+        if (h) *h = id;
         return vr::VRInputError_None;
     }
-    vr::EVRInputError UpdateBooleanComponent(vr::VRInputComponentHandle_t, bool, double) override { return vr::VRInputError_None; }
-    vr::EVRInputError CreateScalarComponent(vr::PropertyContainerHandle_t, const char*, vr::VRInputComponentHandle_t* h, vr::EVRScalarType, vr::EVRScalarUnits) override {
-        if (h) *h = ++nextHandle_;
+    vr::EVRInputError UpdateBooleanComponent(vr::VRInputComponentHandle_t h, bool val, double) override {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = names.find(h);
+        if (it != names.end()) boolStates[it->second] = val;
         return vr::VRInputError_None;
     }
-    vr::EVRInputError UpdateScalarComponent(vr::VRInputComponentHandle_t, float, double) override { return vr::VRInputError_None; }
+    vr::EVRInputError CreateScalarComponent(vr::PropertyContainerHandle_t c, const char* path, vr::VRInputComponentHandle_t* h, vr::EVRScalarType, vr::EVRScalarUnits) override {
+        std::lock_guard<std::mutex> lk(mu);
+        uint64_t id = ++nextHandle_;
+        if (path) names[id] = std::to_string(c) + ":" + path;
+        if (h) *h = id;
+        return vr::VRInputError_None;
+    }
+    vr::EVRInputError UpdateScalarComponent(vr::VRInputComponentHandle_t h, float val, double) override {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = names.find(h);
+        if (it != names.end()) scalarStates[it->second] = val;
+        return vr::VRInputError_None;
+    }
     vr::EVRInputError CreateHapticComponent(vr::PropertyContainerHandle_t, const char*, vr::VRInputComponentHandle_t* h) override {
         if (h) *h = ++nextHandle_;
         return vr::VRInputError_None;
@@ -144,8 +168,11 @@ public:
     vr::ITrackedDeviceServerDriver* hmd = nullptr;
     vr::ITrackedDeviceServerDriver* ctrl = nullptr;
     std::atomic<uint32_t> hmdPoses{0};
+    std::atomic<uint32_t> ctrlPoses{0};
     std::atomic<uint32_t> vsyncs{0};
+    std::mutex poseMu;
     vr::DriverPose_t lastHmdPose{};
+    vr::DriverPose_t lastCtrlPose{};
 
     bool TrackedDeviceAdded(const char*, vr::ETrackedDeviceClass cls, vr::ITrackedDeviceServerDriver* drv) override {
         if (cls == vr::TrackedDeviceClass_HMD) {
@@ -161,9 +188,13 @@ public:
         return false;
     }
     void TrackedDevicePoseUpdated(uint32_t id, const vr::DriverPose_t& pose, uint32_t) override {
+        std::lock_guard<std::mutex> lk(poseMu);
         if (id == 0) {
             lastHmdPose = pose;
             hmdPoses.fetch_add(1);
+        } else if (id == 1) {
+            lastCtrlPose = pose;
+            ctrlPoses.fetch_add(1);
         }
     }
     void VsyncEvent(double) override { vsyncs.fetch_add(1); }
@@ -306,10 +337,47 @@ int main() {
     pShm->qx = 0.0f;
     pShm->qy = 0.7071f;
     pShm->qz = 0.0f;
-    pShm->buttons = T8VR_SV_BTN_TRIGGER;
+    pShm->buttons = T8VR_SV_BTN_TRIGGER | T8VR_SV_BTN_SYSTEM;
     pShm->seq += 1u;
     provider->RunFrame();
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    {
+        std::lock_guard<std::mutex> lk(ctx.host.poseMu);
+        assert(ctx.host.lastHmdPose.poseIsValid == true);
+        assert(ctx.host.lastCtrlPose.poseIsValid == true);
+        assert(ctx.host.lastCtrlPose.deviceIsConnected == true);
+    }
+    {
+        std::lock_guard<std::mutex> lk(ctx.input.mu);
+        assert(ctx.input.boolStates["101:/input/trigger/click"] == true);
+        assert(ctx.input.scalarStates["101:/input/trigger/value"] > 0.5f);
+        assert(ctx.input.boolStates["100:/input/system/click"] == true);
+        assert(ctx.input.boolStates["100:/proximity"] == true);
+    }
+
+    // Verify stale pose (>500ms without seq updates) marks tracking unavailable & releases buttons
+    std::this_thread::sleep_for(std::chrono::milliseconds(560));
+    provider->RunFrame();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+        std::lock_guard<std::mutex> lk(ctx.host.poseMu);
+        assert(ctx.host.lastHmdPose.poseIsValid == false);
+        assert(ctx.host.lastHmdPose.result == vr::TrackingResult_Calibrating_OutOfRange);
+        assert(ctx.host.lastCtrlPose.poseIsValid == false);
+        assert(ctx.host.lastCtrlPose.deviceIsConnected == false);
+    }
+    assert(ctx.host.hmd->GetPose().poseIsValid == false);
+    assert(ctx.host.ctrl->GetPose().poseIsValid == false);
+    {
+        std::lock_guard<std::mutex> lk(ctx.input.mu);
+        assert(ctx.input.boolStates["101:/input/trigger/click"] == false);
+        assert(ctx.input.scalarStates["101:/input/trigger/value"] == 0.0f);
+        assert(ctx.input.boolStates["101:/input/a/click"] == false);
+        assert(ctx.input.boolStates["101:/input/grip/click"] == false);
+        assert(ctx.input.boolStates["100:/input/system/click"] == false);
+        assert(ctx.input.boolStates["100:/proximity"] == false);
+    }
 
     // Verify published SBS frame in Local\T8VR_SteamVR_Frame
     HANDLE hFrame = OpenFileMappingA(FILE_MAP_READ, FALSE, T8VR_FRAME_SHM_NAME);

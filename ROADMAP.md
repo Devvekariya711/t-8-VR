@@ -74,6 +74,12 @@ Before adding new tracking or shader features, validate the two unmeasured/untes
    - Upgraded default resolution from `2340×1080` (`1170×1080`/eye) to **`3840×1776` (`1920×1776`/eye)** (`2.70×` pixels) locked at **`60 fps / 60 Hz`** (`1920×1200` desktop capture matches `105°` cinema width `~1:1`), with `Quality` presets (`native`, `balanced`, `2k`, `max`).
    - Added `16x` anisotropic filtering on curved desktop/cinema mipmaps (`media_bgra_tex.anisotropy`) and optional `spatial_aq` support on `NvencZeroLatencyEncoder` (kept off by default at `3840×1776` so live encode stays `~8–10 ms` inside `60 fps`, well within `16.67 ms` vs `15–22 ms` with CUDA AQ).
    - Set default bitrates to **`30.0 Mbps` USB** (`12.0 Mbps` ABR floor) and **`16.0 Mbps` 5 GHz Wi-Fi** (`6.0 Mbps` ABR floor).
+3. **Security, Media A/V, SteamVR & Decoder Hardening Pass (`Dec 11, 2026`):**
+   - **Wi-Fi Mutual Auth (`wifi_auth.py`, `protocol.py`, `server.py`, `NetClient.kt`, `MainActivity.kt`):** Added persistent 8-char `wifi_pair.json` Pair Code (`--pin` / `--new-pair`, auto-synced over USB ADB via Launcher), HMAC-SHA256 challenge-response on **both** pose/control (`9944`) and video (`9945`) TCP connections, and IP brute-force rate limiting.
+   - **Non-blocking Pose Replacement & SteamVR Keyboard (`server.py`):** Moved pose receive loops onto per-connection worker threads with idle timeout (`10s`) so a stalled socket never blocks replacement reconnects, cleared SteamVR buttons on disconnect, and moved `KEY_UNICODE`/`KEY_VK`/`DICTATE` ahead of SteamVR early return so `KEYBD` works inside SteamVR.
+   - **SteamVR Disconnect State (`driver_t8vr.cpp`):** Added `500 ms` sequence-staleness detection clearing HMD/controller `poseIsValid` (`deviceIsConnected = false` on controller) and releasing all HMD/controller buttons/axis values when updates stop.
+   - **Media Audio & Accurate Seeking (`media_player.py`):** Added stereo `48 kHz` S16LE PCM audio decode + Windows `winmm.dll` `WaveOutAudioSink` playback synced with video PTS/pause/seek, plus `backward=True` forward keyframe-to-target decode so `+5s` seeks land cleanly at `~5.0s`.
+   - **Decoder Overload GOP Protection (`VideoDecoder.kt`):** Synchronized frame queue with bounded `dequeueInputBuffer` retries and automatic keyframe-wait + `mc.flush()` reset instead of dropping P-frames mid-GOP.
 
 ---
 

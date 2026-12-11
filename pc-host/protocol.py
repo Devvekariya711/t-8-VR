@@ -16,6 +16,9 @@ POSE_MAGIC = 0x31505256  # "VRP1" little-endian
 VIDEO_MAGIC = 0x31465256  # "VRF1" little-endian
 CALIB_MAGIC = 0x31435256  # "VRC1" little-endian
 INPUT_MAGIC = 0x31495256  # "VRI1" little-endian
+AUTH_CHALLENGE_MAGIC = 0x31415256  # "VRA1" little-endian
+AUTH_RESPONSE_MAGIC = 0x32415256   # "VRA2" little-endian
+AUTH_RESULT_MAGIC = 0x33415256     # "VRA3" little-endian
 
 FLAG_KEYFRAME = 1 << 0
 FLAG_CODEC_HEVC = 1 << 1
@@ -64,6 +67,14 @@ CALIB_STRUCT = struct.Struct("<IIffffffffI")
 # VideoFrameHeader: magic(I), frame_id(I), echo_seq_id(I), flags(I),
 # echo_client_ts_ns(Q), pose_qw, pose_qx, pose_qy, pose_qz (4f), payload_len(I) -> 44 bytes
 FRAME_HDR_STRUCT = struct.Struct("<IIIIQffffI")
+
+# Wi-Fi mutual challenge-response authentication structs:
+# Challenge (PC -> Phone): magic(I), version(I), nonce(16s) -> 24 bytes
+AUTH_CHALLENGE_STRUCT = struct.Struct("<II16s")
+# Response (Phone -> PC): magic(I), hmac_sha256(32s) -> 36 bytes
+AUTH_RESPONSE_STRUCT = struct.Struct("<I32s")
+# Result (PC -> Phone): magic(I), status(I: 1=ok, 0=fail) -> 8 bytes
+AUTH_RESULT_STRUCT = struct.Struct("<II")
 
 
 @dataclass(slots=True)

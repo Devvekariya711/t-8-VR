@@ -4,8 +4,6 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class VideoDecoder(
@@ -13,16 +11,17 @@ class VideoDecoder(
     private val metaRing: FrameMetaRing,
     private val onFormatChanged: ((width: Int, height: Int) -> Unit)? = null,
 ) {
-    private val inputQueue = ArrayBlockingQueue<VideoFramePacket>(16)
-    private val running = AtomicBoolean(false)
+    private val queueLock = Object()
+    private val frameDeque = ArrayDeque<VideoFramePacket>(16)
+    private var needKeyframe = true
 
+    private val running = AtomicBoolean(false)
     private val feedLock = Any()
     private val lifecycleLock = Any()
     private var feedThread: Thread? = null
     private var drainThread: Thread? = null
     @Volatile private var codec: MediaCodec? = null
     private var activeIsHevc: Boolean? = null
-    @Volatile private var gotFirstKeyframe = false
 
     @Volatile var decodedFrames: Long = 0L
     @Volatile var videoWidth: Int = 2340
@@ -47,6 +46,11 @@ class VideoDecoder(
 
     fun stop() = synchronized(lifecycleLock) {
         if (!running.compareAndSet(true, false)) return
+        synchronized(queueLock) {
+            frameDeque.clear()
+            needKeyframe = true
+            queueLock.notifyAll()
+        }
         feedThread?.interrupt()
         drainThread?.interrupt()
         feedThread?.join(1500)
@@ -54,27 +58,37 @@ class VideoDecoder(
         feedThread = null
         drainThread = null
         releaseCodec()
-        inputQueue.clear()
-        gotFirstKeyframe = false
     }
 
     fun submitFrame(pkt: VideoFramePacket) {
         if (!running.get()) return
         val isKey = (pkt.flags and Protocol.FLAG_KEYFRAME) != 0
-        // If queue backs up over Wi-Fi, flush cleanly only at a keyframe boundary so Exynos HEVC never breaks its GOP.
-        if (isKey && inputQueue.size >= 3) {
-            inputQueue.clear()
-        }
-        if (!inputQueue.offer(pkt)) {
-            inputQueue.clear()
-            gotFirstKeyframe = false
-            inputQueue.offer(pkt)
+        synchronized(queueLock) {
+            if (isKey && frameDeque.size >= 3) {
+                frameDeque.clear()
+                needKeyframe = false
+            }
+            if (frameDeque.size >= 16) {
+                frameDeque.clear()
+                if (isKey) {
+                    needKeyframe = false
+                    frameDeque.addLast(pkt)
+                } else {
+                    needKeyframe = true
+                }
+            } else {
+                frameDeque.addLast(pkt)
+            }
+            queueLock.notifyAll()
         }
     }
 
     fun resetWaitForKeyframe() {
-        gotFirstKeyframe = false
-        inputQueue.clear()
+        synchronized(queueLock) {
+            frameDeque.clear()
+            needKeyframe = true
+            queueLock.notifyAll()
+        }
     }
 
     private fun ensureCodec(isHevc: Boolean): MediaCodec? = synchronized(feedLock) {
@@ -137,38 +151,68 @@ class VideoDecoder(
 
     private fun feedLoop() {
         while (running.get()) {
-            val pkt = try {
-                inputQueue.poll(50, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                break
-            } ?: continue
-
-            val isKey = (pkt.flags and Protocol.FLAG_KEYFRAME) != 0
-            val isHevc = (pkt.flags and Protocol.FLAG_CODEC_HEVC) != 0
-
-            if (!gotFirstKeyframe) {
-                if (!isKey) continue
-                gotFirstKeyframe = true
+            var pkt: VideoFramePacket? = null
+            synchronized(queueLock) {
+                while (running.get() && frameDeque.isEmpty()) {
+                    try {
+                        queueLock.wait(50)
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                }
+                if (!running.get()) return
+                while (frameDeque.isNotEmpty()) {
+                    val cand = frameDeque.removeFirst()
+                    val candKey = (cand.flags and Protocol.FLAG_KEYFRAME) != 0
+                    if (needKeyframe && !candKey) {
+                        continue
+                    }
+                    needKeyframe = false
+                    pkt = cand
+                    break
+                }
             }
+            val framePkt = pkt ?: continue
+            val isKey = (framePkt.flags and Protocol.FLAG_KEYFRAME) != 0
+            val isHevc = (framePkt.flags and Protocol.FLAG_CODEC_HEVC) != 0
 
             try {
                 val mc = ensureCodec(isHevc) ?: continue
-                val idx = mc.dequeueInputBuffer(20_000)
+                var idx = -1
+                var retries = 0
+                while (running.get() && retries < 15) {
+                    val disrupted = synchronized(queueLock) { needKeyframe }
+                    if (disrupted && !isKey) break
+                    idx = mc.dequeueInputBuffer(20_000)
+                    if (idx >= 0) break
+                    retries += 1
+                }
                 if (idx >= 0) {
                     val buf = mc.getInputBuffer(idx)
                     if (buf != null) {
                         buf.clear()
-                        buf.put(pkt.payload)
-                        metaRing.put(pkt)
-                        val ptsUs = pkt.frameId.toLong() * 10_000L
+                        buf.put(framePkt.payload)
+                        metaRing.put(framePkt)
+                        val ptsUs = framePkt.frameId.toLong() * 10_000L
                         val cFlags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                        mc.queueInputBuffer(idx, 0, pkt.payload.size, ptsUs, cFlags)
+                        mc.queueInputBuffer(idx, 0, framePkt.payload.size, ptsUs, cFlags)
+                    }
+                } else {
+                    Log.w("T8VR", "MediaCodec overloaded — resyncing at next keyframe")
+                    resetWaitForKeyframe()
+                    synchronized(feedLock) {
+                        if (codec === mc) {
+                            try {
+                                mc.flush()
+                            } catch (_: Exception) {
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
                 Log.e("T8VR", "MediaCodec feed error (${e.javaClass.simpleName}): ${e.message}")
                 releaseCodec()
-                gotFirstKeyframe = false
+                resetWaitForKeyframe()
                 try {
                     Thread.sleep(150)
                 } catch (_: InterruptedException) {

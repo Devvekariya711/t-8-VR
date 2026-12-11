@@ -21,6 +21,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 sys.path.insert(0, str(PC_HOST_DIR))
 from server import find_adb  # noqa: E402
 from steamvr_bridge import find_steamvr_runtime, register_steamvr_driver  # noqa: E402
+from wifi_auth import load_or_create_pair_code  # noqa: E402
 from wifi_discovery import get_local_ipv4_addrs  # noqa: E402
 
 
@@ -274,9 +275,15 @@ class LauncherApp:
                     self.log_q.put("DETAIL:No USB phone detected (open t8-VR on phone or check USB cable).")
                     return
                 use_60 = "true" if self.profile_var.get() == "cool60" else "false"
+                pair_pin = load_or_create_pair_code()
                 subprocess.run([adb, "shell", "input", "keyevent", "KEYCODE_WAKEUP"], capture_output=True, timeout=5, creationflags=NO_WINDOW)
                 subprocess.run(
-                    [adb, "shell", "am", "start", "-n", "com.t8vr.client/.MainActivity", "--ez", "use_60hz", use_60],
+                    [
+                        adb, "shell", "am", "start",
+                        "-n", "com.t8vr.client/.MainActivity",
+                        "--ez", "use_60hz", use_60,
+                        "--es", "wifi_pin", pair_pin,
+                    ],
                     capture_output=True,
                     timeout=8,
                     creationflags=NO_WINDOW,
@@ -322,7 +329,8 @@ class LauncherApp:
         elif self.link_var.get() == "wifi":
             addrs = get_local_ipv4_addrs()
             ip = addrs[0][0] if addrs else "LAN"
-            self.status_var.set(f"Streaming Wi-Fi ({mode}) | PC IP: {ip}")
+            pin = load_or_create_pair_code()
+            self.status_var.set(f"Streaming Wi-Fi ({mode}) | IP: {ip} | Pair: {pin}")
         else:
             self.status_var.set(f"Streaming USB ({mode}) | Plug phone & wear JioDive")
 

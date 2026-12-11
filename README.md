@@ -29,8 +29,9 @@ See:
    # Quality Presets (native=2340x1080, balanced=3520x1620, 2k=3840x1776 default, max=4096x1888):
    e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --quality balanced
 
-   # Untethered 5 GHz Wi-Fi Mode (16.0 Mbps default, adaptive down to 6.0 Mbps):
-   e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --wifi
+   # Untethered 5 GHz Wi-Fi 2K-Eye Mode (16.0 Mbps default, HMAC-SHA256 authenticated on both pose & video ports):
+   e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --wifi --quality 2k
+   # Optional: --pin XXXX-XXXX (set custom Pair Code) or --new-pair (rotate Pair Code)
 
    # Comfort / Motion-Clarity Test: 120fps on USB @ 30.0 Mbps HEVC:
    e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --fps 120

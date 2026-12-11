@@ -61,9 +61,11 @@ def build_beacon_payload(
     pose_port: int = POSE_PORT,
     video_port: int = VIDEO_PORT,
     hostname: str | None = None,
+    auth_required: bool = True,
 ) -> bytes:
     host = (hostname or socket.gethostname() or "PC").replace("|", "_")
-    return f"{DISCOVERY_BEACON_PREFIX}|{pose_port}|{video_port}|{host}".encode("utf-8")
+    auth_flag = 1 if auth_required else 0
+    return f"{DISCOVERY_BEACON_PREFIX}|{pose_port}|{video_port}|{host}|{auth_flag}".encode("utf-8")
 
 
 class WifiDiscoveryBeacon:
@@ -74,10 +76,12 @@ class WifiDiscoveryBeacon:
         pose_port: int = POSE_PORT,
         video_port: int = VIDEO_PORT,
         discovery_port: int = DISCOVERY_PORT,
+        auth_required: bool = True,
     ) -> None:
         self.pose_port = pose_port
         self.video_port = video_port
         self.discovery_port = discovery_port
+        self.auth_required = auth_required
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._sock: socket.socket | None = None
@@ -101,7 +105,7 @@ class WifiDiscoveryBeacon:
         sock.settimeout(0.5)
         self._sock = sock
 
-        payload = build_beacon_payload(self.pose_port, self.video_port)
+        payload = build_beacon_payload(self.pose_port, self.video_port, auth_required=self.auth_required)
 
         def _loop() -> None:
             last_bcast = 0.0

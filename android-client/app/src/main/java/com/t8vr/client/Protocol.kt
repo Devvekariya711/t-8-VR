@@ -16,11 +16,20 @@ object Protocol {
     const val VIDEO_MAGIC = 0x31465256 // "VRF1" LE
     const val CALIB_MAGIC = 0x31435256 // "VRC1" LE
     const val INPUT_MAGIC = 0x31495256 // "VRI1" LE
+    const val AUTH_CHALLENGE_MAGIC = 0x31415256 // "VRA1" LE
+    const val AUTH_RESPONSE_MAGIC = 0x32415256 // "VRA2" LE
+    const val AUTH_RESULT_MAGIC = 0x33415256 // "VRA3" LE
+
+    const val AUTH_ROLE_POSE = 1
+    const val AUTH_ROLE_VIDEO = 2
 
     const val POSE_PACKET_BYTES = 32
     const val INPUT_PACKET_BYTES = 32
     const val FRAME_HEADER_BYTES = 44
     const val CALIB_PACKET_BYTES = 44
+    const val AUTH_CHALLENGE_BYTES = 24
+    const val AUTH_RESPONSE_BYTES = 36
+    const val AUTH_RESULT_BYTES = 8
 
     const val FLAG_KEYFRAME = 1 shl 0
     const val FLAG_CODEC_HEVC = 1 shl 1
