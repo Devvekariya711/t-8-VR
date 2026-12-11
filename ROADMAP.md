@@ -1,9 +1,9 @@
 # t-8-VR Roadmap — Chapter 2 (Validation, Optimization & Software)
 
 > Ground rules for every Chapter 2 phase:
-> 1. Do not silently degrade the **`60 Hz` Cool USB default** (`221 MHz` phone GPU, `24.0 Mbps` HEVC USB / `10.0 Mbps` Wi-Fi).
+> 1. Do not silently degrade the **`60 Hz / 60 fps` Cool USB default** (`221 MHz` phone GPU, `3840×1776` 2K-per-eye, **`30.0 Mbps` HEVC USB / `16.0 Mbps` Wi-Fi**).
 > 2. Measure changes empirically (include **PC RTX 4060 temp/wattage** alongside phone `BAT/SKIN/AP`) against explicit pass/fail gates below.
-> 3. Keep the phone **SteamVR / 6DoF** track realistic for seated cockpit sims, cinema, and gamepad play rather than over-promising wireless 6DoF dodging.
+> 3. Keep interactive VR practical and clutter-free first (`60 Hz` clarity, cinema/cockpit/gamepad play), deferring `6DoF` to a future ultra-low-FPS phone-camera pass.
 
 ---
 
@@ -58,21 +58,27 @@ Before adding new tracking or shader features, validate the two unmeasured/untes
 
 ---
 
-## Phase 9 — Outside-In PC Webcam 6DoF & Safety Passthrough *(Implemented & Live-Verified `Dec 10, 2026`)*
+## Phase 9 — Outside-In PC Webcam 6DoF *(Optional Hidden CLI / Deprioritized)*
 
-1. **OpenTrack ArUco Support + Integrated PC Webcam 6DoF Tracker (`pc-host/webcam_6dof.py`) — DONE:**
-   - Generated ready-to-print `80x80 mm` `DICT_4X4_50` 2x2 marker board ([aruco_jiodive_board.png](aruco_jiodive_board.png)) and `9x6` chessboard intrinsics target ([aruco_chessboard_calib.png](aruco_chessboard_calib.png)), plus live `--calibrate-cam` (`webcam_calib.json`) and OpenTrack 6DoF `pos_x_m/pos_y_m/pos_z_m` + SteamVR `driver_t8vr.dll` `T8VRSteamVRPoseShm` `px/py/pz` forwarding.
-   - Built `Aruco6DoFSolver` + 6-state anisotropic `HeadPosKalmanFilter` (`solvePnP` `SOLVEPNP_SQPNP`, stationary micro-deadband) running on a shared `WebcamService` PC thread so leaning moves the virtual cinema/room & SteamVR pose while keeping `+0.0 °C` added phone heat.
-2. **Safety Seated Boundary & Webcam Peek (`--peek`, key `N`, `FIT -> PEEK`) — DONE:**
-   - Added subtle radial amber boundary warning vignette (`compute_boundary_warn`, `> 30 cm` seated radius) and instant mirrored laptop-webcam floating Peek passthrough (`--peek`, console `[N]`, phone `FIT -> PEEK`, Gamepad `R3` -> `INPUT_ACTION_PEEK` `14`) inside [pc-host/stereo_renderer.py](pc-host/stereo_renderer.py) and [MainActivity.kt](android-client/app/src/main/java/com/t8vr/client/MainActivity.kt).
-   - **Verified Results:**
-     - Synthetic `50 cm` idle RMS jitter (`±0.25 px` noise across 45 frames in [test_phase9.py](pc-host/tests/test_phase9.py)): **`x=0.084 mm, y=0.078 mm, z=1.628 mm`** (`< 2.0 mm` gate), plus graceful center-damped `3DoF` fallback above **`55°`** off-axis yaw (`tracking=False`, damped to `< 0.35x`).
-     - Live `Integrated Webcam` (`640x480`) + Galaxy A35 (`--6dof --peek` @ `60 Hz`): **`Disp 59.8 | Vid 60.8 | Draw 12.966 ms`**, phone battery **`32.7 → 32.7 °C`** (`+0.0 °C` delta vs baseline `32.7 °C`). *(Physical paper print + live desk ArUco tracking ready when printed at `100%` scale.)*
+- `pc-host/webcam_6dof.py` + stereo parallax + `--6dof`/`--peek` CLI flags remain intact in backend/tests, but webcam ArUco/Peek UI controls were removed from the Android `FIT` drawer and PC Launcher in the Wrap-Up Pass (`Dec 11, 2026`) per user workflow preference.
+- **Future Direction (Phase 10+):** Low-rate, lightweight on-phone camera visual odometry (`6DoF`) for untethered/no-webcam use once core `60 Hz` visual polish is complete.
 
 ---
 
-## Phase 10 — Optional Advanced Experiments
+## Wrap-Up Optimization & Bugfix Pass *(Completed `Dec 11, 2026`)*
 
-*(Only pursue after Phases 6–9 pass)*
-- **Hardware Mod Support:** Document external `5V` USB fan + graphite pad temps at `120 Hz`, optional per-eye measured distortion mesh LUT JSON (for custom `42 mm` lenses), and strictly opt-in experimental `--bfi` test flag.
-- **Portability & Controllers:** Multi-encoder probe (`NVENC` / `AMF` / `QSV`), device profile JSONs (`profiles/<model>.json`) + 1st-run wizard, and optional `MediaPipe Hands` / Bluetooth Joy-Con / 2nd-phone IMU wand drivers (ranked below physical gamepad + gaze keyboard).
+1. **Android Black-Screen Fix (`VrGlRenderer.kt`, `MainActivity.kt`, `VideoDecoder.kt`, `NetClient.kt`):**
+   - Fixed ES 3.0 `GL_INVALID_OPERATION (0x502)` caused by `u_kb_tex` sharing unit `0` with `samplerExternalOES` when `KEYBD` was closed, plus removed `onNewIntent -> recreate()` teardown on launcher re-launches.
+   - Added Exynos `c2.exynos.hevc.decoder` `4096×1920` max-size hints, leak-safe codec cleanup, and `crop-left/right/top/bottom` texel-step alignment; deferred `USB OK` status until the first valid `VRI1` video header arrives.
+2. **2K-Per-Eye Supersampling, Anisotropy & Bitrate Optimization (`stereo_renderer.py`, `nvenc_encoder.py`, `server.py`, `launcher.py`):**
+   - Upgraded default resolution from `2340×1080` (`1170×1080`/eye) to **`3840×1776` (`1920×1776`/eye)** (`2.70×` pixels) locked at **`60 fps / 60 Hz`** (`1920×1200` desktop capture matches `105°` cinema width `~1:1`), with `Quality` presets (`native`, `balanced`, `2k`, `max`).
+   - Added `16x` anisotropic filtering on curved desktop/cinema mipmaps (`media_bgra_tex.anisotropy`) and optional `spatial_aq` support on `NvencZeroLatencyEncoder` (kept off by default at `3840×1776` so live encode stays `~8–10 ms` inside `60 fps`, well within `16.67 ms` vs `15–22 ms` with CUDA AQ).
+   - Set default bitrates to **`30.0 Mbps` USB** (`12.0 Mbps` ABR floor) and **`16.0 Mbps` 5 GHz Wi-Fi** (`6.0 Mbps` ABR floor).
+
+---
+
+## Phase 10 — Future Experiments (Backlog)
+
+- **Lightweight Phone-Camera 6DoF:** Low-FPS/low-heat optical flow or corner tracking when user revisits 6DoF.
+- **Hardware Mod Support:** External `5V` USB fan + graphite pad temps at `120 Hz`, per-eye measured distortion mesh LUT JSON (for custom `42 mm` lenses), and strictly opt-in experimental `--bfi` test flag.
+- **Portability & Controllers:** Multi-encoder probe (`NVENC` / `AMF` / `QSV`), device profile JSONs (`profiles/<model>.json`) + 1st-run wizard, and optional gamepads/IMU wands.

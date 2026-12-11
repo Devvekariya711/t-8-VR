@@ -13,13 +13,14 @@ class NvencZeroLatencyEncoder:
 
     def __init__(
         self,
-        width: int = 2340,
-        height: int = 1080,
+        width: int = 3840,
+        height: int = 1776,
         fps: int = 60,
-        bitrate_mbps: float = 28.0,
+        bitrate_mbps: float = 30.0,
         codec: str = "hevc",
-        preset: str = "p2",
+        preset: str = "p1",
         gop_sec: float = 2.0,
+        spatial_aq: bool = False,
     ) -> None:
         if codec not in ("hevc", "h264"):
             raise ValueError(f"Unsupported codec: {codec!r}")
@@ -39,7 +40,7 @@ class NvencZeroLatencyEncoder:
         self.ctx.bit_rate = int(bitrate_mbps * 1_000_000)
         self.ctx.max_b_frames = 0
         self.ctx.gop_size = max(15, int(fps * gop_sec))
-        self.ctx.options = {
+        opts = {
             "preset": preset,
             "tune": "ull",
             "rc": "cbr",
@@ -50,7 +51,20 @@ class NvencZeroLatencyEncoder:
             "aud": "1",
             "forced-idr": "1",
         }
-        self.ctx.open()
+        if spatial_aq:
+            opts["spatial-aq"] = "1"
+            opts["aq-strength"] = "8"
+        self.ctx.options = opts
+        try:
+            self.ctx.open()
+        except Exception:
+            if spatial_aq:
+                opts.pop("spatial-aq", None)
+                opts.pop("aq-strength", None)
+                self.ctx.options = opts
+                self.ctx.open()
+            else:
+                raise
 
         self.frame = av.VideoFrame(width, height, "nv12")
         self._y_stride = self.frame.planes[0].line_size

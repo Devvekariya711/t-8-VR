@@ -21,7 +21,6 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 sys.path.insert(0, str(PC_HOST_DIR))
 from server import find_adb  # noqa: E402
 from steamvr_bridge import find_steamvr_runtime, register_steamvr_driver  # noqa: E402
-from webcam_6dof import generate_aruco_board_png, generate_chessboard_png  # noqa: E402
 from wifi_discovery import get_local_ipv4_addrs  # noqa: E402
 
 
@@ -29,7 +28,7 @@ class LauncherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("t-8-VR Launcher")
-        self.root.geometry("540x445")
+        self.root.geometry("560x445")
         self.root.resizable(False, False)
         self.root.configure(bg="#0E141C")
 
@@ -39,11 +38,10 @@ class LauncherApp:
         self.link_var = tk.StringVar(value="usb")
         self.mode_var = tk.StringVar(value="desktop")
         self.profile_var = tk.StringVar(value="cool60")
+        self.quality_var = tk.StringVar(value="2k")
         self.gaze_var = tk.BooleanVar(value=True)
         self.sharpen_var = tk.BooleanVar(value=False)
         self.mirror_var = tk.BooleanVar(value=False)
-        self.dof6_var = tk.BooleanVar(value=False)
-        self.peek_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Starting USB Desktop Cinema...")
         self.detail_var = tk.StringVar(value="Phone: checking USB...")
         self.media_path: str | None = None
@@ -123,11 +121,38 @@ class LauncherApp:
                 font=("Segoe UI", 9),
             ).pack(side="left", padx=3)
 
+        # Quality preset selector (Default 2K-per-eye sharp)
+        qf = tk.Frame(self.root, bg=bg, padx=16, pady=4)
+        qf.pack(fill="x")
+        tk.Label(qf, text="Quality:", font=("Segoe UI", 9, "bold"), bg=bg, fg=muted, width=10, anchor="w").pack(side="left")
+        for label, val in (
+            ("2K-Eye Sharp (Default)", "2k"),
+            ("Balanced (1.5x)", "balanced"),
+            ("Cool 1080p", "native"),
+        ):
+            tk.Radiobutton(
+                qf,
+                text=label,
+                variable=self.quality_var,
+                value=val,
+                command=self.restart_stream,
+                indicatoron=False,
+                bg="#1C2938",
+                selectcolor="#00695C",
+                fg=fg,
+                activebackground="#23374D",
+                activeforeground=fg,
+                relief="flat",
+                padx=8,
+                pady=4,
+                font=("Segoe UI", 9),
+            ).pack(side="left", padx=2)
+
         # Link selector + options
         lf = tk.Frame(self.root, bg=bg, padx=16, pady=4)
         lf.pack(fill="x")
         tk.Label(lf, text="Connection:", font=("Segoe UI", 9, "bold"), bg=bg, fg=muted, width=10, anchor="w").pack(side="left")
-        for label, val in (("USB (Fast & Cool)", "usb"), ("5 GHz Wi-Fi", "wifi")):
+        for label, val in (("USB (30 Mbps Fast)", "usb"), ("5 GHz Wi-Fi (16 Mbps)", "wifi")):
             tk.Radiobutton(
                 lf,
                 text=label,
@@ -166,27 +191,6 @@ class LauncherApp:
                 activeforeground=fg,
                 font=("Segoe UI", 9),
             ).pack(side="left", padx=(0, 12))
-
-        wf = tk.Frame(self.root, bg=bg, padx=16, pady=2)
-        wf.pack(fill="x")
-        tk.Label(wf, text="Webcam:", font=("Segoe UI", 9, "bold"), bg=bg, fg=muted, width=10, anchor="w").pack(side="left")
-        for text, var in (
-            ("Webcam 6DoF (ArUco)", self.dof6_var),
-            ("Webcam Peek", self.peek_var),
-        ):
-            tk.Checkbutton(
-                wf,
-                text=text,
-                variable=var,
-                command=self.restart_stream,
-                bg=bg,
-                fg=fg,
-                selectcolor="#1C2938",
-                activebackground=bg,
-                activeforeground=fg,
-                font=("Segoe UI", 9),
-            ).pack(side="left", padx=(0, 14))
-        self._btn(wf, "Print ArUco Target", self.generate_markers, "#263648").pack(side="right")
 
         # Utility buttons
         bf1 = tk.Frame(self.root, bg=bg, padx=16, pady=6)
@@ -258,15 +262,6 @@ class LauncherApp:
         else:
             messagebox.showerror("SteamVR Driver", msg)
 
-    def generate_markers(self) -> None:
-        board = generate_aruco_board_png()
-        chess = generate_chessboard_png()
-        messagebox.showinfo(
-            "ArUco & Chessboard Generated",
-            f"Saved 80x80mm JioDive marker board (print at 100% scale):\n{board}\n\n"
-            f"Optional webcam intrinsics chessboard:\n{chess}",
-        )
-
     def launch_phone_app(self) -> None:
         def _run() -> None:
             adb = find_adb()
@@ -298,23 +293,27 @@ class LauncherApp:
         py = str(VENV_PYTHON if VENV_PYTHON.is_file() else sys.executable)
         mode = self.mode_var.get()
         is_120 = self.profile_var.get() == "smooth120"
-        cmd = [py, "-u", str(SERVER_PY), "--mode", mode, "--fps", "120" if is_120 else "60"]
+        cmd = [
+            py,
+            "-u",
+            str(SERVER_PY),
+            "--mode",
+            mode,
+            "--fps",
+            "120" if is_120 else "60",
+            "--quality",
+            self.quality_var.get(),
+        ]
         if mode == "media" and self.media_path:
             cmd.extend(["--input", self.media_path])
         if self.link_var.get() == "wifi":
             cmd.append("--wifi")
-        elif is_120:
-            cmd.extend(["--bitrate", "30"])
         if not self.gaze_var.get():
             cmd.append("--no-gaze")
         if self.sharpen_var.get():
             cmd.extend(["--sharpen", "0.45"])
         if self.mirror_var.get():
             cmd.append("--mirror")
-        if self.dof6_var.get():
-            cmd.append("--6dof")
-        if self.peek_var.get():
-            cmd.append("--peek")
         if self.srt_path:
             cmd.extend(["--srt", self.srt_path])
 

@@ -225,15 +225,14 @@ class NetClient(
                 sock.soTimeout = if (targetHost == Protocol.DEFAULT_HOST) 3000 else 2000
                 sock.connect(InetSocketAddress(targetHost, Protocol.VIDEO_PORT), 1000)
                 activeVideoSock = sock
-                videoConnected = true
                 onVideoReconnect()
-                onConnectionChanged(poseConnected, videoConnected)
 
                 val dis = DataInputStream(sock.getInputStream())
                 var bwStartNs = System.nanoTime()
                 var bwBytes = 0L
                 var prevRecvNs = 0L
                 var avgFrameMs = 16.67f
+                var firstFrameSeen = false
 
                 while (running.get()) {
                     dis.readFully(hdrBytes)
@@ -241,6 +240,11 @@ class NetClient(
                     val magic = hdrBuf.int
                     if (magic != Protocol.VIDEO_MAGIC) {
                         throw IOException("Desynced magic: 0x${magic.toString(16)}")
+                    }
+                    if (!firstFrameSeen) {
+                        firstFrameSeen = true
+                        videoConnected = true
+                        onConnectionChanged(poseConnected, videoConnected)
                     }
                     val frameId = hdrBuf.int
                     val echoSeqId = hdrBuf.int

@@ -225,10 +225,13 @@ def test_launcher_gui_constructs_cleanly(monkeypatch) -> None:
         assert app.mode_var.get() == "desktop"
         assert app.link_var.get() == "usb"
         assert app.profile_var.get() == "cool60"
+        assert app.quality_var.get() == "2k"
         assert app.gaze_var.get() is True
         app.profile_var.set("smooth120")
+        app.quality_var.set("balanced")
         app.mode_var.set("mtp")
         assert app.profile_var.get() == "smooth120"
+        assert app.quality_var.get() == "balanced"
         assert app.mode_var.get() == "mtp"
         assert app.sharpen_var.get() is False
         app.on_close()

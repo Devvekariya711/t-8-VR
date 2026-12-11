@@ -53,8 +53,10 @@ class VrGlRenderer(
     private var kbUploadedVersion = -1
 
     private var surfaceTexture: SurfaceTexture? = null
+    private var videoSurface: Surface? = null
     private var oesTexId = 0
     private var program = 0
+    private var loggedGlError = false
 
     private var uStMatrixLoc = -1
     private var uEyeIndexLoc = -1
@@ -159,7 +161,15 @@ class VrGlRenderer(
         uKbAimLoc = GLES30.glGetUniformLocation(program, "u_kb_aim")
         uKbDwellLoc = GLES30.glGetUniformLocation(program, "u_kb_dwell")
 
-        onSurfaceReady(Surface(st))
+        videoSurface?.release()
+        val surf = Surface(st)
+        videoSurface = surf
+        onSurfaceReady(surf)
+    }
+
+    fun releaseSurface() {
+        videoSurface?.release()
+        videoSurface = null
     }
 
     fun openKeyboard() {
@@ -270,12 +280,18 @@ class VrGlRenderer(
         }
 
         val drawT0 = System.nanoTime()
+        GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glUseProgram(program)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glUniform1i(uTexLoc, 0)
+        // Always bind u_kb_tex to unit 1 so sampler2D never collides with samplerExternalOES on unit 0.
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, kbTexId)
+        GLES30.glUniform1i(uKbTexLoc, 1)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
         GLES30.glUniform1i(uAtwEnabledLoc, if (atwEnabled) 1 else 0)
         GLES30.glUniform1i(uLensWarpEnabledLoc, if (lensWarpEnabled) 1 else 0)
@@ -334,6 +350,14 @@ class VrGlRenderer(
 
         GLES30.glDisableVertexAttribArray(0)
         GLES30.glDisableVertexAttribArray(1)
+
+        if (!loggedGlError) {
+            val err = GLES30.glGetError()
+            if (err != GLES30.GL_NO_ERROR) {
+                loggedGlError = true
+                Log.e("T8VR", "GL draw error: 0x${err.toString(16)}")
+            }
+        }
 
         val subMs = (System.nanoTime() - drawT0) / 1_000_000f
         drawSubmitMs = if (drawSubmitMs == 0f) subMs else drawSubmitMs * 0.9f + subMs * 0.1f

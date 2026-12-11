@@ -379,6 +379,18 @@ def setup_adb_reverse(pose_port: int = POSE_PORT, video_port: int = VIDEO_PORT) 
             )
 
         online = [ln.strip() for ln in devs.stdout.splitlines() if "\tdevice" in ln]
+        for _ in range(4):
+            if online:
+                break
+            time.sleep(0.25)
+            devs = subprocess.run(
+                [adb, "devices"],
+                capture_output=True,
+                text=True,
+                timeout=_ADB_CMD_TIMEOUT_S,
+                creationflags=no_win,
+            )
+            online = [ln.strip() for ln in devs.stdout.splitlines() if "\tdevice" in ln]
         if not online:
             print(
                 "[adb] ERROR: No authorized USB Android device found! "
@@ -688,7 +700,7 @@ def _keyboard_calib_loop(
 
     print(
         "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR [5]=MTP | [G]=Gaze [S]=PC Sharpen [P]=Mirror [L]=Subs | "
-        "[6]=6DoF [N]=Peek [F]=Format [[/]]=Arc [Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
+        "[F]=Format [[/]]=Arc [Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
     )
     while not stop_ev.is_set():
         if not msvcrt.kbhit():
@@ -846,10 +858,10 @@ def _keyboard_calib_loop(
 
 
 def run_server(
-    width: int = 2340,
-    height: int = 1080,
+    width: int = 3840,
+    height: int = 1776,
     fps: int = 60,
-    bitrate_mbps: float = 24.0,
+    bitrate_mbps: float = 30.0,
     codec: str = "hevc",
     preset: str = "p1",
     bind_host: str = "127.0.0.1",
@@ -1083,8 +1095,9 @@ def run_server(
                         pass
 
                 if adaptive_bitrate and tx_ms > 0.0:
-                    min_bps = 4.5 if is_wifi else 8.0
-                    if tx_ms > 12.0:
+                    min_bps = 6.0 if is_wifi else 12.0
+                    stall_ms = 12.0 if is_wifi else 18.0
+                    if tx_ms > stall_ms:
                         slow_tx_streak += 1
                         fast_tx_streak = 0
                         if slow_tx_streak >= 2 and cur_bps > min_bps:
@@ -1439,6 +1452,14 @@ def resolve_cli_mode_and_input(
     return (resolved_mode, media_input)
 
 
+QUALITY_PRESETS: dict[str, tuple[int, int]] = {
+    "native": (2340, 1080),
+    "balanced": (3520, 1620),
+    "2k": (3840, 1776),
+    "max": (4096, 1888),
+}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="t-8-VR PC stereo renderer and NVENC streamer")
     parser.add_argument("positional_input", nargs="*", help="Optional video file path (auto-activates --mode media)")
@@ -1447,9 +1468,9 @@ def main() -> None:
     parser.add_argument("--stereo", default="auto", help="Stereo/projection layout: auto, flat, sbs, ou, sbs_immersive, vr180, vr360, vr360_tb")
     parser.add_argument("--window", default=None, help="Optional window title filter for --mode desktop")
     parser.add_argument("--wifi", action="store_true", help="Stream over 5 GHz Wi-Fi instead of USB (UDP auto-discovery)")
-    parser.add_argument("--opentrack", action="store_true", help="Stream 3DoF/6DoF head pose over OpenTrack UDP")
-    parser.add_argument("--6dof", dest="enable_6dof", action="store_true", help="Enable outside-in PC webcam ArUco 6DoF tracking")
-    parser.add_argument("--peek", action="store_true", help="Show instant laptop webcam passthrough Peek window")
+    parser.add_argument("--opentrack", action="store_true", help="Stream 3DoF head pose over OpenTrack UDP")
+    parser.add_argument("--6dof", dest="enable_6dof", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--peek", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--cam-index", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--marker-mm", type=float, default=36.0, help=argparse.SUPPRESS)
     parser.add_argument("--pos-gain", type=float, default=1.0, help=argparse.SUPPRESS)
@@ -1460,10 +1481,11 @@ def main() -> None:
     parser.add_argument("--arc", type=float, default=105.0, help="Curved cinema screen horizontal arc in degrees (default: 105)")
     parser.add_argument("--distance", type=float, default=1.9, help="Virtual cinema viewing distance in meters (default: 1.9)")
     parser.add_argument("--fps", type=int, default=60, help="Target stream FPS (default: 60)")
-    parser.add_argument("--bitrate", type=float, default=None, help="Target CBR bitrate in Mbps (default: 24 USB, 10 Wi-Fi)")
+    parser.add_argument("--quality", choices=tuple(QUALITY_PRESETS.keys()), default=None, help="Render preset: native (2340x1080), balanced (3520x1620), 2k (3840x1776 default), max (4096x1888)")
+    parser.add_argument("--bitrate", type=float, default=None, help="Target CBR bitrate in Mbps (default: 30 USB, 16 Wi-Fi)")
     parser.add_argument("--codec", choices=("hevc", "h264"), default="hevc", help="Hardware NVENC codec (default: hevc)")
-    parser.add_argument("--width", type=int, default=2340, help=argparse.SUPPRESS)
-    parser.add_argument("--height", type=int, default=1080, help=argparse.SUPPRESS)
+    parser.add_argument("--width", type=int, default=3840, help=argparse.SUPPRESS)
+    parser.add_argument("--height", type=int, default=1776, help=argparse.SUPPRESS)
     parser.add_argument("--preset", default="p1", help=argparse.SUPPRESS)
     parser.add_argument("--bind", default="127.0.0.1", help=argparse.SUPPRESS)
     parser.add_argument("--no-adaptive", action="store_true", help=argparse.SUPPRESS)
@@ -1483,10 +1505,11 @@ def main() -> None:
     bind_host = "0.0.0.0" if args.wifi else args.bind
     use_adb = not args.no_adb and not args.wifi and bind_host == "127.0.0.1"
     is_wifi = bind_host != "127.0.0.1"
-    bitrate_mbps = args.bitrate if args.bitrate is not None else (10.0 if is_wifi else 24.0)
+    bitrate_mbps = args.bitrate if args.bitrate is not None else (16.0 if is_wifi else 30.0)
+    stream_w, stream_h = QUALITY_PRESETS[args.quality] if args.quality is not None else (args.width, args.height)
     run_server(
-        width=args.width,
-        height=args.height,
+        width=stream_w,
+        height=stream_h,
         fps=args.fps,
         bitrate_mbps=bitrate_mbps,
         codec=args.codec,

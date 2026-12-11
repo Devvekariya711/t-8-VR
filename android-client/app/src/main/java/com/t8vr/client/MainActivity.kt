@@ -59,7 +59,6 @@ class MainActivity : Activity() {
     private lateinit var btnKeybd: Button
     private lateinit var btnRecenter: Button
     private lateinit var btnHide: Button
-    private lateinit var btnPeek: Button
     private lateinit var btnCas: Button
     private lateinit var btnGov: Button
     private lateinit var btnBreak: Button
@@ -138,7 +137,14 @@ class MainActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        recreate()
+        if (coolIdle) return
+        applyIntentOverrides()
+        applyEffectiveRefreshRate()
+        applyEffectiveBrightness()
+        if (::renderer.isInitialized && initKbOpen != renderer.keyboardOverlay.visible) {
+            setKeyboardVisible(initKbOpen)
+        }
+        updateAccessibilityLabels()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -196,18 +202,20 @@ class MainActivity : Activity() {
         )
 
         renderer = VrGlRenderer(imuTracker, metaRing) { surface ->
-            decoder?.stop()
-            val dec = VideoDecoder(surface, metaRing) { w, h ->
-                if (w > 0 && h > 0) {
-                    renderer.videoWidthPx = w
-                    renderer.videoHeightPx = h
-                    renderer.renderAspect = (w * 0.5f) / h.toFloat()
+            synchronized(this@MainActivity) {
+                decoder?.stop()
+                val dec = VideoDecoder(surface, metaRing) { w, h ->
+                    if (w > 0 && h > 0) {
+                        renderer.videoWidthPx = w
+                        renderer.videoHeightPx = h
+                        renderer.renderAspect = (w * 0.5f) / h.toFloat()
+                    }
                 }
-            }
-            decoder = dec
-            dec.start()
-            if (isResumed) {
-                netClient.start()
+                decoder = dec
+                if (isResumed) {
+                    dec.start()
+                    netClient.start()
+                }
             }
         }
         // Compute landscape physical pixels-per-mm from real display metrics
@@ -220,6 +228,7 @@ class MainActivity : Activity() {
 
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
+            preserveEGLContextOnPause = true
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
             contentDescription = "VR viewport. Tap to click, hold 0.5 seconds to recenter, hold 1.4 seconds to toggle gaze keyboard."
@@ -498,11 +507,6 @@ class MainActivity : Activity() {
             )
         }
         row2.addView(btnRefresh)
-        btnPeek = makeToggleButton("PEEK", "Toggle laptop webcam passthrough Peek window") {
-            netClient.sendInputAction(Protocol.INPUT_ACTION_PEEK, flags = 0)
-            showCalibToast("Toggled Webcam Peek")
-        }
-        row2.addView(btnPeek)
         row2.addView(makeToggleButton("RESET", "Reset optical fit, thermal, CAS, and color-blind defaults") {
             renderer.screenIpdMm = 71.5f
             renderer.zoom = 0.87f
@@ -873,7 +877,6 @@ class MainActivity : Activity() {
         btnCas.contentDescription = "Post-decode sharpening ${casLabel(casStrength).removePrefix("CAS:")}. Tap to cycle."
         btnGov.contentDescription = if (thermalGovEnabled) "Thermal governor automatic. Tap to turn off." else "Thermal governor off. Tap for automatic."
         btnBreak.contentDescription = if (breakReminderEnabled) "20-minute eye break reminder enabled. Tap to turn off." else "Eye break reminder off. Tap to enable."
-        btnPeek.contentDescription = "Toggle laptop webcam passthrough Peek window."
         btnColorBlind.contentDescription = "Color blind correction filter ${cbLabel(cbMode).removePrefix("CB:")}. Tap to cycle Off, Protanopia, Deuteranopia, Tritanopia."
     }
 
@@ -1262,6 +1265,10 @@ class MainActivity : Activity() {
         if (!coolIdle) {
             val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
             displayListener?.let { dm.unregisterDisplayListener(it) }
+            decoder?.stop()
+            if (::renderer.isInitialized) {
+                renderer.releaseSurface()
+            }
         }
         super.onDestroy()
     }

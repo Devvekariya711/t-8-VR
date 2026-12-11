@@ -212,7 +212,7 @@ def test_steamvr_shm_opentrack_and_input_peek_dispatch() -> None:
     assert content.peek_enabled is False
 
 
-def test_marker_generation_calibration_io_and_launcher(tmp_path: Path, monkeypatch) -> None:
+def test_marker_generation_calibration_io(tmp_path: Path) -> None:
     board_png = generate_aruco_board_png(tmp_path / "aruco.png")
     chess_png = generate_chessboard_png(tmp_path / "chess.png")
     assert board_png.is_file() and chess_png.is_file()
@@ -233,25 +233,3 @@ def test_marker_generation_calibration_io_and_launcher(tmp_path: Path, monkeypat
     loaded = load_camera_intrinsics(calib_file, width=1280, height=960)
     assert loaded.calibrated is True
     assert math.isclose(loaded.camera_matrix[0, 0], orig.camera_matrix[0, 0] * 2.0, abs_tol=1e-4)
-
-    # Verify Launcher constructs cleanly with Phase 9 controls
-    import tkinter as tk
-    import launcher
-
-    monkeypatch.setattr(launcher.LauncherApp, "start_stream", lambda self: None)
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        app = launcher.LauncherApp(root)
-        root.update_idletasks()
-        assert app.dof6_var.get() is False
-        assert app.peek_var.get() is False
-        app.dof6_var.set(True)
-        app.peek_var.set(True)
-        assert app.dof6_var.get() is True and app.peek_var.get() is True
-        app.on_close()
-    finally:
-        try:
-            root.destroy()
-        except Exception:
-            pass

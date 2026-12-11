@@ -107,3 +107,29 @@ def test_setup_adb_reverse_recovers_from_protocol_fault_and_timeout(monkeypatch)
     assert ["adb.exe", "kill-server"] in cmds
     assert ["adb.exe", "reverse", "tcp:9944", "tcp:9944"] in cmds
     assert ["adb.exe", "reverse", "tcp:9945", "tcp:9945"] in cmds
+
+
+def test_setup_adb_reverse_retries_cold_usb_enumeration(monkeypatch) -> None:
+    monkeypatch.setattr(server, "find_adb", lambda: "adb.exe")
+    monkeypatch.setattr(server.time, "sleep", lambda _s: None)
+    dev_calls = 0
+
+    def _fake_run(cmd, *args, **kwargs):
+        nonlocal dev_calls
+        action = cmd[1]
+        if action == "start-server":
+            return subprocess.CompletedProcess(cmd, 0, "", "* daemon started successfully\n")
+        if action == "devices":
+            dev_calls += 1
+            if dev_calls < 3:
+                return subprocess.CompletedProcess(cmd, 0, "List of devices attached\n\n", "")
+            return subprocess.CompletedProcess(
+                cmd, 0, "List of devices attached\nRZCY82B1JHY\tdevice\n\n", ""
+            )
+        if action == "reverse":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(f"Unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(server.subprocess, "run", _fake_run)
+    assert server.setup_adb_reverse(9944, 9945) is True
+    assert dev_calls == 3

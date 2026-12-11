@@ -119,3 +119,41 @@ def test_matrix_configs_and_30min_budget() -> None:
     assert res_steady.skin_delta_c == 1.0
     assert res_steady.avg_dec_ms == 11.0
     assert res_steady.avg_echo_ms == 37.0
+
+
+def test_wrapup_2k_defaults_spatial_aq_and_anisotropy() -> None:
+    import inspect
+    import server
+    from stereo_renderer import StereoTestRenderer
+
+    sig = inspect.signature(server.run_server)
+    assert sig.parameters["width"].default == 3840
+    assert sig.parameters["height"].default == 1776
+    assert sig.parameters["fps"].default == 60
+    assert sig.parameters["bitrate_mbps"].default == 30.0
+    assert sig.parameters["capture_max_width"].default == 1920
+    assert server.QUALITY_PRESETS["2k"] == (3840, 1776)
+    assert server.QUALITY_PRESETS["balanced"] == (3520, 1620)
+    assert server.QUALITY_PRESETS["native"] == (2340, 1080)
+
+    # Default ULL 3840x1776 @ 30 Mbps HEVC + explicit Spatial AQ option must open & encode cleanly
+    enc = NvencZeroLatencyEncoder(width=3840, height=1776, fps=60, bitrate_mbps=30.0, codec="hevc", preset="p1")
+    enc_aq = NvencZeroLatencyEncoder(width=1280, height=720, fps=60, bitrate_mbps=30.0, codec="hevc", preset="p1", spatial_aq=True)
+    try:
+        payload, is_key = enc.encode_staging(force_idr=True)
+        assert is_key and len(payload) > 0
+        payload_aq, is_key_aq = enc_aq.encode_staging(force_idr=True)
+        assert is_key_aq and len(payload_aq) > 0
+    finally:
+        enc.close()
+        enc_aq.close()
+
+    # Anisotropic mipmap texture upload on StereoTestRenderer
+    renderer = StereoTestRenderer(width=1280, height=720)
+    try:
+        frame = b"\x80" * (320 * 180 * 4)
+        renderer.upload_bgra(320, 180, frame)
+        assert renderer.media_bgra_tex is not None
+        assert float(renderer.media_bgra_tex.anisotropy) >= 1.0
+    finally:
+        renderer.close()

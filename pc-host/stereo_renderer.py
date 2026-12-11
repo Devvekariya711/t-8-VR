@@ -708,6 +708,9 @@ class StereoTestRenderer:
             self.media_bgra_tex = self.ctx.texture((width, height), 4)
             self.media_bgra_tex.swizzle = pixel_format
             self.media_bgra_tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+            max_aniso = float(getattr(self.ctx, "max_anisotropy", 1.0) or 1.0)
+            if max_aniso > 1.0:
+                self.media_bgra_tex.anisotropy = min(16.0, max_aniso)
             self.media_bgra_tex.repeat_x = False
             self.media_bgra_tex.repeat_y = False
             self._media_tex_w = width

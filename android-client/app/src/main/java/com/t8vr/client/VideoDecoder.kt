@@ -16,9 +16,11 @@ class VideoDecoder(
     private val inputQueue = ArrayBlockingQueue<VideoFramePacket>(16)
     private val running = AtomicBoolean(false)
 
+    private val feedLock = Any()
+    private val lifecycleLock = Any()
     private var feedThread: Thread? = null
     private var drainThread: Thread? = null
-    private var codec: MediaCodec? = null
+    @Volatile private var codec: MediaCodec? = null
     private var activeIsHevc: Boolean? = null
     @Volatile private var gotFirstKeyframe = false
 
@@ -31,7 +33,7 @@ class VideoDecoder(
     private var fpsWindowStartNs = 0L
     private var fpsCount = 0
 
-    fun start() {
+    fun start() = synchronized(lifecycleLock) {
         if (!running.compareAndSet(false, true)) return
         feedThread = Thread({ feedLoop() }, "DecoderFeedThread").apply {
             priority = Thread.MAX_PRIORITY
@@ -43,12 +45,12 @@ class VideoDecoder(
         }
     }
 
-    fun stop() {
+    fun stop() = synchronized(lifecycleLock) {
         if (!running.compareAndSet(true, false)) return
         feedThread?.interrupt()
         drainThread?.interrupt()
-        feedThread?.join(500)
-        drainThread?.join(500)
+        feedThread?.join(1500)
+        drainThread?.join(1500)
         feedThread = null
         drainThread = null
         releaseCodec()
@@ -75,27 +77,49 @@ class VideoDecoder(
         inputQueue.clear()
     }
 
-    private fun ensureCodec(isHevc: Boolean): MediaCodec? {
+    private fun ensureCodec(isHevc: Boolean): MediaCodec? = synchronized(feedLock) {
+        if (!running.get()) return null
         val current = codec
         if (current != null && activeIsHevc == isHevc) return current
 
         releaseCodec()
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         val fmt = MediaFormat.createVideoFormat(mime, videoWidth, videoHeight).apply {
+            setInteger(MediaFormat.KEY_MAX_WIDTH, 4096)
+            setInteger(MediaFormat.KEY_MAX_HEIGHT, 1920)
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
         }
         val mc = MediaCodec.createDecoderByType(mime)
-        mc.configure(fmt, outputSurface, null, 0)
-        mc.start()
+        try {
+            mc.configure(fmt, outputSurface, null, 0)
+            mc.start()
+        } catch (t: Throwable) {
+            try {
+                mc.release()
+            } catch (_: Throwable) {
+            }
+            throw t
+        }
+        if (!running.get()) {
+            try {
+                mc.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                mc.release()
+            } catch (_: Throwable) {
+            }
+            return null
+        }
         Log.i("T8VR", "MediaCodec started: name=${mc.name} mime=$mime ${videoWidth}x${videoHeight}")
         codec = mc
         activeIsHevc = isHevc
         return mc
     }
 
-    private fun releaseCodec() {
+    private fun releaseCodec() = synchronized(feedLock) {
         val mc = codec
         codec = null
         activeIsHevc = null
@@ -142,9 +166,14 @@ class VideoDecoder(
                     }
                 }
             } catch (e: Exception) {
-                Log.e("T8VR", "MediaCodec feed error: ${e.message}")
+                Log.e("T8VR", "MediaCodec feed error (${e.javaClass.simpleName}): ${e.message}")
                 releaseCodec()
                 gotFirstKeyframe = false
+                try {
+                    Thread.sleep(150)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
         }
     }
@@ -183,12 +212,16 @@ class VideoDecoder(
                     }
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val fmt = mc.outputFormat
-                    if (fmt.containsKey(MediaFormat.KEY_WIDTH)) {
-                        videoWidth = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                    var w = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else videoWidth
+                    var h = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else videoHeight
+                    if (fmt.containsKey("crop-left") && fmt.containsKey("crop-right")) {
+                        w = (fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1).coerceAtLeast(320)
                     }
-                    if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
-                        videoHeight = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    if (fmt.containsKey("crop-top") && fmt.containsKey("crop-bottom")) {
+                        h = (fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1).coerceAtLeast(240)
                     }
+                    videoWidth = w
+                    videoHeight = h
                     onFormatChanged?.invoke(videoWidth, videoHeight)
                 }
             } catch (_: IllegalStateException) {
