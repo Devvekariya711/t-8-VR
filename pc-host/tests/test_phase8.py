@@ -199,17 +199,22 @@ def test_spectator_mirror_left_eye_and_window_exclusion() -> None:
         assert int(arr[:, :, :3].max()) > 180
         assert int(arr[:, :, 3].min()) == 255
 
-        # Measure per-frame mirror overhead across 30 frames at 60 Hz frame cadence
-        t0 = time.perf_counter()
-        for i in range(30):
-            renderer.render_nv12((1.0, 0.0, 0.0, 0.0), i * 0.016, y, uv)
-        base_ms = (time.perf_counter() - t0) * 1000.0 / 30.0
+        # Measure median per-frame mirror overhead across 3 passes of 30 frames
+        base_samples = []
+        mir_samples = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            for i in range(30):
+                renderer.render_nv12((1.0, 0.0, 0.0, 0.0), i * 0.016, y, uv)
+            base_samples.append((time.perf_counter() - t0) * 1000.0 / 30.0)
 
-        t1 = time.perf_counter()
-        for i in range(30):
-            renderer.render_nv12((1.0, 0.0, 0.0, 0.0), i * 0.016, y, uv)
-            mirror.submit_nv12(y, uv, 2340, 1080, every_n=2, min_interval_s=0.030)
-        with_mirror_ms = (time.perf_counter() - t1) * 1000.0 / 30.0
+            t1 = time.perf_counter()
+            for i in range(30):
+                renderer.render_nv12((1.0, 0.0, 0.0, 0.0), i * 0.016, y, uv)
+                mirror.submit_nv12(y, uv, 2340, 1080, every_n=2, min_interval_s=0.030)
+            mir_samples.append((time.perf_counter() - t1) * 1000.0 / 30.0)
+        base_ms = float(np.median(base_samples))
+        with_mirror_ms = float(np.median(mir_samples))
         overhead_ms = max(0.0, with_mirror_ms - base_ms)
         print(f"\n[mirror-bench] base={base_ms:.3f}ms with_mirror={with_mirror_ms:.3f}ms overhead={overhead_ms:.3f}ms")
         assert overhead_ms < 0.30

@@ -35,7 +35,11 @@ typedef struct T8VRSteamVRPoseShm {
     uint32_t buttons;
     uint32_t recenter_seq;
     float ipd_m;
-    uint8_t reserved[28];
+    float px;
+    float py;
+    float pz;
+    uint32_t pos_flags;
+    uint8_t reserved[12];
 } T8VRSteamVRPoseShm;
 
 typedef struct T8VRSteamVRFrameHeader {

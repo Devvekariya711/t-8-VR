@@ -38,6 +38,7 @@ object Protocol {
     const val INPUT_ACTION_KEY_VK = 11
     const val INPUT_ACTION_DICTATE = 12
     const val INPUT_ACTION_KB_ACTIVE = 13
+    const val INPUT_ACTION_PEEK = 14
 
     const val INPUT_BTN_TRIGGER = 1 shl 0
     const val INPUT_BTN_GRIP = 1 shl 1

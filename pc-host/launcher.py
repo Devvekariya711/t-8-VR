@@ -21,6 +21,7 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 sys.path.insert(0, str(PC_HOST_DIR))
 from server import find_adb  # noqa: E402
 from steamvr_bridge import find_steamvr_runtime, register_steamvr_driver  # noqa: E402
+from webcam_6dof import generate_aruco_board_png, generate_chessboard_png  # noqa: E402
 from wifi_discovery import get_local_ipv4_addrs  # noqa: E402
 
 
@@ -28,7 +29,7 @@ class LauncherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("t-8-VR Launcher")
-        self.root.geometry("520x425")
+        self.root.geometry("540x445")
         self.root.resizable(False, False)
         self.root.configure(bg="#0E141C")
 
@@ -41,6 +42,8 @@ class LauncherApp:
         self.gaze_var = tk.BooleanVar(value=True)
         self.sharpen_var = tk.BooleanVar(value=False)
         self.mirror_var = tk.BooleanVar(value=False)
+        self.dof6_var = tk.BooleanVar(value=False)
+        self.peek_var = tk.BooleanVar(value=False)
         self.status_var = tk.StringVar(value="Starting USB Desktop Cinema...")
         self.detail_var = tk.StringVar(value="Phone: checking USB...")
         self.media_path: str | None = None
@@ -164,6 +167,27 @@ class LauncherApp:
                 font=("Segoe UI", 9),
             ).pack(side="left", padx=(0, 12))
 
+        wf = tk.Frame(self.root, bg=bg, padx=16, pady=2)
+        wf.pack(fill="x")
+        tk.Label(wf, text="Webcam:", font=("Segoe UI", 9, "bold"), bg=bg, fg=muted, width=10, anchor="w").pack(side="left")
+        for text, var in (
+            ("Webcam 6DoF (ArUco)", self.dof6_var),
+            ("Webcam Peek", self.peek_var),
+        ):
+            tk.Checkbutton(
+                wf,
+                text=text,
+                variable=var,
+                command=self.restart_stream,
+                bg=bg,
+                fg=fg,
+                selectcolor="#1C2938",
+                activebackground=bg,
+                activeforeground=fg,
+                font=("Segoe UI", 9),
+            ).pack(side="left", padx=(0, 14))
+        self._btn(wf, "Print ArUco Target", self.generate_markers, "#263648").pack(side="right")
+
         # Utility buttons
         bf1 = tk.Frame(self.root, bg=bg, padx=16, pady=6)
         bf1.pack(fill="x")
@@ -234,6 +258,15 @@ class LauncherApp:
         else:
             messagebox.showerror("SteamVR Driver", msg)
 
+    def generate_markers(self) -> None:
+        board = generate_aruco_board_png()
+        chess = generate_chessboard_png()
+        messagebox.showinfo(
+            "ArUco & Chessboard Generated",
+            f"Saved 80x80mm JioDive marker board (print at 100% scale):\n{board}\n\n"
+            f"Optional webcam intrinsics chessboard:\n{chess}",
+        )
+
     def launch_phone_app(self) -> None:
         def _run() -> None:
             adb = find_adb()
@@ -278,6 +311,10 @@ class LauncherApp:
             cmd.extend(["--sharpen", "0.45"])
         if self.mirror_var.get():
             cmd.append("--mirror")
+        if self.dof6_var.get():
+            cmd.append("--6dof")
+        if self.peek_var.get():
+            cmd.append("--peek")
         if self.srt_path:
             cmd.extend(["--srt", self.srt_path])
 

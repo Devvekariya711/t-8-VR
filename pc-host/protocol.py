@@ -33,6 +33,7 @@ INPUT_ACTION_KEY_UNICODE = 10
 INPUT_ACTION_KEY_VK = 11
 INPUT_ACTION_DICTATE = 12
 INPUT_ACTION_KB_ACTIVE = 13
+INPUT_ACTION_PEEK = 14
 
 INPUT_BTN_TRIGGER = 1 << 0
 INPUT_BTN_GRIP = 1 << 1
@@ -280,6 +281,14 @@ def quat_to_rot_mat3(qw: float, qx: float, qy: float, qz: float) -> tuple[float,
     )
 
 
+def quat_forward_angle_deg(qw: float, qx: float, qy: float, qz: float) -> float:
+    """Return off-axis angle in degrees from world forward `(0, 0, -1)` (`0..180`)."""
+    _, _, _, _, _, _, r02, r12, r22 = quat_to_rot_mat3(qw, qx, qy, qz)
+    # Forward ray = -col2 = (-r02, -r12, -r22); dot with (0, 0, -1) = r22.
+    dot = max(-1.0, min(1.0, r22))
+    return math.degrees(math.acos(dot))
+
+
 def quat_to_view_mat4(
     qw: float,
     qx: float,
@@ -287,21 +296,23 @@ def quat_to_view_mat4(
     qz: float,
     eye_offset_x: float = 0.0,
     eye_height_y: float = 1.65,
+    pos_x: float = 0.0,
+    pos_y: float = 0.0,
+    pos_z: float = 0.0,
 ) -> tuple[float, ...]:
-    """Build a 4x4 column-major OpenGL view matrix from head-to-world rotation.
+    """Build a 4x4 column-major OpenGL view matrix from head pose `(q, pos)`.
 
-    World pose of the head center is at (0, eye_height_y, 0) rotated by R(q).
+    World pose of the head center is at `(pos_x, eye_height_y + pos_y, pos_z)` rotated by R(q).
     The eye position in head-local coordinates is (eye_offset_x, 0, 0), so
-    world->eye transform is: V = T(-eye_offset_x, 0, 0) * R^T * T(0, -eye_height_y, 0).
+    world->eye transform is: V = T(-eye_offset_x, 0, 0) * R^T * T(-hx, -hy, -hz).
     """
     r00, r10, r20, r01, r11, r21, r02, r12, r22 = quat_to_rot_mat3(qw, qx, qy, qz)
-    # R^T columns are rows of R:
-    # row0 of R^T = col0 of R = (r00, r10, r20)
-    # row1 of R^T = col1 of R = (r01, r11, r21)
-    # row2 of R^T = col2 of R = (r02, r12, r22)
-    tx = -eye_offset_x - (r00 * 0.0 + r10 * eye_height_y + r20 * 0.0)
-    ty = -(r01 * 0.0 + r11 * eye_height_y + r21 * 0.0)
-    tz = -(r02 * 0.0 + r12 * eye_height_y + r22 * 0.0)
+    hx = float(pos_x)
+    hy = float(eye_height_y + pos_y)
+    hz = float(pos_z)
+    tx = -eye_offset_x - (r00 * hx + r10 * hy + r20 * hz)
+    ty = -(r01 * hx + r11 * hy + r21 * hz)
+    tz = -(r02 * hx + r12 * hy + r22 * hz)
     return (
         r00, r01, r02, 0.0,
         r10, r11, r12, 0.0,

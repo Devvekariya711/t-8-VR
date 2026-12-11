@@ -41,6 +41,7 @@ from protocol import (
     INPUT_ACTION_KEY_VK,
     INPUT_ACTION_MEDIA_SEEK,
     INPUT_ACTION_MENU,
+    INPUT_ACTION_PEEK,
     INPUT_ACTION_RECENTER,
     INPUT_ACTION_RIGHT_CLICK,
     INPUT_ACTION_SCROLL,
@@ -68,6 +69,7 @@ from steamvr_bridge import (
 )
 from stereo_renderer import StereoTestRenderer
 from subtitles import SrtSubtitleTrack, SubtitleOverlayRasterizer, find_adjacent_srt
+from webcam_6dof import WebcamService
 from wifi_discovery import WifiDiscoveryBeacon
 
 CALIB_PATH = Path(__file__).resolve().with_name("calib.json")
@@ -138,6 +140,13 @@ class ContentState:
     subs_enabled: bool = True
     srt_path: str | None = None
     mirror_enabled: bool = False
+    track_6dof: bool = False
+    peek_enabled: bool = False
+    recenter_6dof_req: bool = False
+    pos_x: float = 0.0
+    pos_y: float = 0.0
+    pos_z: float = 0.0
+    has_6dof: bool = False
     sv_buttons: int = 0
     sv_button_until: float = 0.0
     sv_recenter_seq: int = 0
@@ -326,6 +335,16 @@ def handle_input_packet(
             content.sv_recenter_seq += 1
             content.sv_buttons |= SV_BTN_RECENTER
             content.sv_button_until = time.perf_counter() + 0.08
+            content.recenter_6dof_req = True
+            return
+        if pkt.action == INPUT_ACTION_PEEK:
+            if pkt.flags == 1:
+                content.peek_enabled = True
+            elif pkt.flags == 2:
+                content.peek_enabled = False
+            else:
+                content.peek_enabled = not content.peek_enabled
+            print(f"[peek] webcam passthrough -> {'ON' if content.peek_enabled else 'OFF'}")
             return
         if pkt.action == INPUT_ACTION_BUTTON_STATE:
             content.sv_buttons = pkt.flags & 0x0F
@@ -481,7 +500,6 @@ def _pose_accept_loop(
                         pose.client_ts_ns = latest_pose.client_ts_ns
                         pose.qw, pose.qx, pose.qy, pose.qz = qw, qx, qy, qz
                         pose.packets_received += pose_pkts
-                    opentrack.send_quat(qw, qx, qy, qz)
                     with content_lock:
                         now = time.perf_counter()
                         if content.sv_button_until > 0.0 and now >= content.sv_button_until:
@@ -489,9 +507,19 @@ def _pose_accept_loop(
                             content.sv_button_until = 0.0
                         sv_btn = content.sv_buttons
                         sv_rec = content.sv_recenter_seq
+                        px, py, pz = content.pos_x, content.pos_y, content.pos_z
+                        has_6 = content.has_6dof
+                    opentrack.send_quat(qw, qx, qy, qz, pos_x_m=px, pos_y_m=py, pos_z_m=pz)
                     with calib_lock:
                         ipd_m = calib.cam_ipd_mm * 0.001
-                    steamvr.write_pose(qw, qx, qy, qz, buttons=sv_btn, recenter_seq=sv_rec, ipd_m=ipd_m)
+                    steamvr.write_pose(
+                        qw, qx, qy, qz,
+                        buttons=sv_btn,
+                        recenter_seq=sv_rec,
+                        ipd_m=ipd_m,
+                        px=px, py=py, pz=pz,
+                        has_6dof=has_6,
+                    )
         except Exception as exc:
             print(f"[pose] client disconnected ({exc})")
         finally:
@@ -566,7 +594,7 @@ def _keyboard_calib_loop(
 
     print(
         "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR [5]=MTP | [G]=Gaze [S]=PC Sharpen [P]=Mirror [L]=Subs | "
-        "[F]=Format [[/]]=Arc [Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
+        "[6]=6DoF [N]=Peek [F]=Format [[/]]=Arc [Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
     )
     while not stop_ev.is_set():
         if not msvcrt.kbhit():
@@ -580,7 +608,7 @@ def _keyboard_calib_loop(
         else:
             key = ch.decode("ascii", errors="ignore").lower()
 
-        if key in ("1", "2", "3", "4", "5", "g", "s", "p", "l", "f", "[", "]", " ", ",", ".", "h"):
+        if key in ("1", "2", "3", "4", "5", "6", "g", "s", "p", "l", "n", "f", "[", "]", " ", ",", ".", "h"):
             if key == "h":
                 on = opentrack.toggle()
                 print(f"[opentrack] UDP {opentrack.host}:{opentrack.port} -> {'ON' if on else 'OFF'}")
@@ -613,6 +641,12 @@ def _keyboard_calib_loop(
                 elif key == "l":
                     content.subs_enabled = not content.subs_enabled
                     print(f"[subs] subtitles -> {'ON' if content.subs_enabled else 'OFF'}")
+                elif key == "6":
+                    content.track_6dof = not content.track_6dof
+                    print(f"[6dof] webcam ArUco tracking -> {'ON' if content.track_6dof else 'OFF'}")
+                elif key == "n":
+                    content.peek_enabled = not content.peek_enabled
+                    print(f"[peek] webcam passthrough -> {'ON' if content.peek_enabled else 'OFF'}")
                 elif key == "f":
                     if content.mode == "desktop":
                         idx = DESKTOP_LAYOUTS.index(content.desktop_layout) if content.desktop_layout in DESKTOP_LAYOUTS else 0
@@ -667,6 +701,8 @@ def _keyboard_calib_loop(
             elif key == "r":
                 action = CALIB_ACTION_RECENTER
                 should_save = False
+                with content_lock:
+                    content.recenter_6dof_req = True
             elif key == "t":
                 calib.atw_enabled = not calib.atw_enabled
                 action = CALIB_ACTION_TOGGLE_ATW
@@ -742,6 +778,11 @@ def run_server(
     pc_sharpen: float = 0.0,
     mirror_enabled: bool = False,
     srt_path: str | None = None,
+    enable_6dof: bool = False,
+    peek: bool = False,
+    cam_index: int = 0,
+    marker_mm: float = 36.0,
+    pos_gain: float = 1.0,
 ) -> None:
     if use_adb:
         setup_adb_reverse(POSE_PORT, VIDEO_PORT)
@@ -825,7 +866,18 @@ def run_server(
         pc_sharpen=max(0.0, min(1.0, float(pc_sharpen))),
         srt_path=srt_path,
         mirror_enabled=mirror_enabled,
+        track_6dof=enable_6dof,
+        peek_enabled=peek,
     )
+    webcam_svc = WebcamService(
+        cam_index=cam_index,
+        track_6dof=enable_6dof,
+        peek_enabled=peek,
+        pos_gain=pos_gain,
+        marker_len_m=marker_mm * 0.001,
+    )
+    if enable_6dof or peek:
+        webcam_svc.start()
     gaze = GazeMouseController(enabled=gaze_enabled)
     steamvr = SteamVRBridge()
     steamvr.open()
@@ -1020,6 +1072,7 @@ def run_server(
     last_media_seq = -1
     last_sv_seq = -1
     last_sub_key = -1
+    last_peek_seq = -1
     desk_sub_paused = False
     desk_sub_t_sec = 0.0
     desk_sub_prev_wall = time.perf_counter()
@@ -1070,6 +1123,10 @@ def run_server(
                 kb_open = content.kb_active
                 subs_on = content.subs_enabled
                 want_mirror = content.mirror_enabled
+                want_6dof = content.track_6dof
+                want_peek = content.peek_enabled
+                rec_6dof = content.recenter_6dof_req
+                content.recenter_6dof_req = False
                 renderer.pc_sharpen = content.pc_sharpen
                 renderer.screen_arc_deg = content.screen_arc_deg
                 renderer.screen_distance_m = content.screen_distance_m
@@ -1094,6 +1151,33 @@ def run_server(
                 seq_id = pose.seq_id
                 echo_ts = pose.client_ts_ns
                 qw, qx, qy, qz = pose.qw, pose.qx, pose.qy, pose.qz
+
+            webcam_svc.set_modes(track_6dof=want_6dof, peek_enabled=want_peek)
+            webcam_svc.update_imu_quat(qw, qx, qy, qz)
+            if rec_6dof:
+                webcam_svc.recenter()
+
+            pos_xyz = (0.0, 0.0, 0.0)
+            if want_6dof:
+                st6 = webcam_svc.get_pose_state()
+                pos_xyz = (st6.px, st6.py, st6.pz)
+                renderer.boundary_warn = st6.boundary_warn
+                with content_lock:
+                    content.pos_x, content.pos_y, content.pos_z = pos_xyz
+                    content.has_6dof = True
+            else:
+                renderer.boundary_warn = 0.0
+                with content_lock:
+                    content.pos_x = content.pos_y = content.pos_z = 0.0
+                    content.has_6dof = False
+
+            if want_peek:
+                pk = webcam_svc.get_latest_peek_rgb()
+                if pk is not None and pk[0] != last_peek_seq:
+                    last_peek_seq = pk[0]
+                    renderer.upload_peek_rgb(pk[1], pk[2], pk[3])
+            elif renderer.peek_active:
+                renderer.clear_peek()
 
             if cur_mode == "desktop":
                 if capturer is None:
@@ -1204,7 +1288,7 @@ def run_server(
                     renderer.clear_subtitle()
 
             t_r0 = time.perf_counter()
-            renderer.render_nv12((qw, qx, qy, qz), t_r0 - t_start, slot.y_buf, slot.uv_buf)
+            renderer.render_nv12((qw, qx, qy, qz), t_r0 - t_start, slot.y_buf, slot.uv_buf, pos_xyz=pos_xyz)
             t_r1 = time.perf_counter()
 
             slot.frame_id = frame_id
@@ -1226,6 +1310,7 @@ def run_server(
         if media_player is not None:
             media_player.close()
         spectator_mirror.stop()
+        webcam_svc.stop()
         if sub_raster is not None:
             sub_raster.close()
         steamvr.close()
@@ -1268,7 +1353,12 @@ def main() -> None:
     parser.add_argument("--stereo", default="auto", help="Stereo/projection layout: auto, flat, sbs, ou, sbs_immersive, vr180, vr360, vr360_tb")
     parser.add_argument("--window", default=None, help="Optional window title filter for --mode desktop")
     parser.add_argument("--wifi", action="store_true", help="Stream over 5 GHz Wi-Fi instead of USB (UDP auto-discovery)")
-    parser.add_argument("--opentrack", action="store_true", help="Stream 3DoF head orientation over OpenTrack UDP")
+    parser.add_argument("--opentrack", action="store_true", help="Stream 3DoF/6DoF head pose over OpenTrack UDP")
+    parser.add_argument("--6dof", dest="enable_6dof", action="store_true", help="Enable outside-in PC webcam ArUco 6DoF tracking")
+    parser.add_argument("--peek", action="store_true", help="Show instant laptop webcam passthrough Peek window")
+    parser.add_argument("--cam-index", type=int, default=0, help=argparse.SUPPRESS)
+    parser.add_argument("--marker-mm", type=float, default=36.0, help=argparse.SUPPRESS)
+    parser.add_argument("--pos-gain", type=float, default=1.0, help=argparse.SUPPRESS)
     parser.add_argument("--no-gaze", action="store_true", help="Disable JioDive clicker / gaze mouse control")
     parser.add_argument("--mirror", action="store_true", help="Open capture-excluded left-eye spectator window on PC monitor")
     parser.add_argument("--srt", default=None, help="Optional .srt subtitle file (auto-detected in media mode)")
@@ -1327,6 +1417,11 @@ def main() -> None:
         pc_sharpen=args.sharpen,
         mirror_enabled=args.mirror,
         srt_path=args.srt,
+        enable_6dof=args.enable_6dof,
+        peek=args.peek,
+        cam_index=args.cam_index,
+        marker_mm=args.marker_mm,
+        pos_gain=args.pos_gain,
     )
 
 

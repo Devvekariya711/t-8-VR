@@ -39,11 +39,27 @@ class OpenTrackSender:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.packets_sent = 0
 
-    def send_quat(self, qw: float, qx: float, qy: float, qz: float) -> bytes | None:
+    def send_quat(
+        self,
+        qw: float,
+        qx: float,
+        qy: float,
+        qz: float,
+        pos_x_m: float = 0.0,
+        pos_y_m: float = 0.0,
+        pos_z_m: float = 0.0,
+    ) -> bytes | None:
         if not self.enabled:
             return None
         yaw, pitch, roll = quat_to_opentrack_euler_deg(qw, qx, qy, qz)
-        pkt = OPENTRACK_STRUCT.pack(0.0, 0.0, 0.0, yaw, pitch, roll)
+        pkt = OPENTRACK_STRUCT.pack(
+            pos_x_m * 100.0,
+            pos_y_m * 100.0,
+            pos_z_m * 100.0,
+            yaw,
+            pitch,
+            roll,
+        )
         try:
             self._sock.sendto(pkt, (self.host, self.port))
             self.packets_sent += 1

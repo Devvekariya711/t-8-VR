@@ -59,6 +59,7 @@ class MainActivity : Activity() {
     private lateinit var btnKeybd: Button
     private lateinit var btnRecenter: Button
     private lateinit var btnHide: Button
+    private lateinit var btnPeek: Button
     private lateinit var btnCas: Button
     private lateinit var btnGov: Button
     private lateinit var btnBreak: Button
@@ -497,6 +498,11 @@ class MainActivity : Activity() {
             )
         }
         row2.addView(btnRefresh)
+        btnPeek = makeToggleButton("PEEK", "Toggle laptop webcam passthrough Peek window") {
+            netClient.sendInputAction(Protocol.INPUT_ACTION_PEEK, flags = 0)
+            showCalibToast("Toggled Webcam Peek")
+        }
+        row2.addView(btnPeek)
         row2.addView(makeToggleButton("RESET", "Reset optical fit, thermal, CAS, and color-blind defaults") {
             renderer.screenIpdMm = 71.5f
             renderer.zoom = 0.87f
@@ -867,6 +873,7 @@ class MainActivity : Activity() {
         btnCas.contentDescription = "Post-decode sharpening ${casLabel(casStrength).removePrefix("CAS:")}. Tap to cycle."
         btnGov.contentDescription = if (thermalGovEnabled) "Thermal governor automatic. Tap to turn off." else "Thermal governor off. Tap for automatic."
         btnBreak.contentDescription = if (breakReminderEnabled) "20-minute eye break reminder enabled. Tap to turn off." else "Eye break reminder off. Tap to enable."
+        btnPeek.contentDescription = "Toggle laptop webcam passthrough Peek window."
         btnColorBlind.contentDescription = "Color blind correction filter ${cbLabel(cbMode).removePrefix("CB:")}. Tap to cycle Off, Protanopia, Deuteranopia, Tritanopia."
     }
 
@@ -1170,6 +1177,13 @@ class MainActivity : Activity() {
                     if (event.repeatCount == 0) {
                         netClient.sendInputAction(Protocol.INPUT_ACTION_DICTATE)
                         showCalibToast("Windows Dictation (Win+H)")
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_BUTTON_THUMBR -> {
+                    if (event.repeatCount == 0) {
+                        netClient.sendInputAction(Protocol.INPUT_ACTION_PEEK, flags = 0)
+                        showCalibToast("Toggled Webcam Peek")
                     }
                     return true
                 }

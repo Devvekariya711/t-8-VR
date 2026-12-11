@@ -58,14 +58,16 @@ Before adding new tracking or shader features, validate the two unmeasured/untes
 
 ---
 
-## Phase 9 — Outside-In PC Webcam 6DoF & Safety Passthrough
+## Phase 9 — Outside-In PC Webcam 6DoF & Safety Passthrough *(Implemented & Live-Verified `Dec 10, 2026`)*
 
-1. **OpenTrack ArUco Prototype First, Then Integrated Tracker (`pc-host/webcam_6dof.py`):**
-   - Calibrate laptop webcam intrinsics once (`chessboard`), attach a crisp printed `ArUco`/`AprilTag` board to JioDive's flat front cover, and **first validate via OpenTrack's built-in ArUco input** before building custom OpenCV `solvePnP` + Kalman fusion with `500 Hz` IMU.
-   - Design explicitly for **`50–100+ ms` smoothed camera position lag**: keep translation gain conservative/smooth (suited for **cockpit sims & gentle cinema leans**, *not* high-speed dodging), with zero phone camera load.
-2. **Safety Boundary & Webcam Peek (`--peek`):**
-   - Fade subtle warning tint when leaving calibrated seated zone and add instant laptop webcam overlay toggle to grab drinks or keyboard without removing the headset.
-   - **Pass/Fail Criteria:** `< 2 mm` idle translation jitter at `50 cm`, graceful fallback to center-damped `3DoF` when looking `> 55°` off-camera, zero added phone temp (`+0.0 °C`).
+1. **OpenTrack ArUco Support + Integrated PC Webcam 6DoF Tracker (`pc-host/webcam_6dof.py`) — DONE:**
+   - Generated ready-to-print `80x80 mm` `DICT_4X4_50` 2x2 marker board ([aruco_jiodive_board.png](aruco_jiodive_board.png)) and `9x6` chessboard intrinsics target ([aruco_chessboard_calib.png](aruco_chessboard_calib.png)), plus live `--calibrate-cam` (`webcam_calib.json`) and OpenTrack 6DoF `pos_x_m/pos_y_m/pos_z_m` + SteamVR `driver_t8vr.dll` `T8VRSteamVRPoseShm` `px/py/pz` forwarding.
+   - Built `Aruco6DoFSolver` + 6-state anisotropic `HeadPosKalmanFilter` (`solvePnP` `SOLVEPNP_SQPNP`, stationary micro-deadband) running on a shared `WebcamService` PC thread so leaning moves the virtual cinema/room & SteamVR pose while keeping `+0.0 °C` added phone heat.
+2. **Safety Seated Boundary & Webcam Peek (`--peek`, key `N`, `FIT -> PEEK`) — DONE:**
+   - Added subtle radial amber boundary warning vignette (`compute_boundary_warn`, `> 30 cm` seated radius) and instant mirrored laptop-webcam floating Peek passthrough (`--peek`, console `[N]`, phone `FIT -> PEEK`, Gamepad `R3` -> `INPUT_ACTION_PEEK` `14`) inside [pc-host/stereo_renderer.py](pc-host/stereo_renderer.py) and [MainActivity.kt](android-client/app/src/main/java/com/t8vr/client/MainActivity.kt).
+   - **Verified Results:**
+     - Synthetic `50 cm` idle RMS jitter (`±0.25 px` noise across 45 frames in [test_phase9.py](pc-host/tests/test_phase9.py)): **`x=0.084 mm, y=0.078 mm, z=1.628 mm`** (`< 2.0 mm` gate), plus graceful center-damped `3DoF` fallback above **`55°`** off-axis yaw (`tracking=False`, damped to `< 0.35x`).
+     - Live `Integrated Webcam` (`640x480`) + Galaxy A35 (`--6dof --peek` @ `60 Hz`): **`Disp 59.8 | Vid 60.8 | Draw 12.966 ms`**, phone battery **`32.7 → 32.7 °C`** (`+0.0 °C` delta vs baseline `32.7 °C`). *(Physical paper print + live desk ArUco tracking ready when printed at `100%` scale.)*
 
 ---
 

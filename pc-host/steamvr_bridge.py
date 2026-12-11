@@ -31,8 +31,8 @@ SLOT_BYTES = MAX_SBS_W * MAX_SBS_H * 4
 FRAME_HEADER_BYTES = 64
 TOTAL_FRAME_SHM_BYTES = FRAME_HEADER_BYTES + 2 * SLOT_BYTES
 
-# struct T8VRSteamVRPoseShm (64 bytes): magic, seq, qw, qx, qy, qz, buttons, recenter_seq, ipd_m, reserved[28]
-POSE_SHM_STRUCT = struct.Struct("<IIffffIIf28s")
+# struct T8VRSteamVRPoseShm (64 bytes): magic, seq, qw, qx, qy, qz, buttons, recenter_seq, ipd_m, px, py, pz, pos_flags, reserved[12]
+POSE_SHM_STRUCT = struct.Struct("<IIffffIIffffI12s")
 # struct T8VRSteamVRFrameHeader (64 bytes): magic, seq, active_slot, width, height, format, flags, timestamp_us, reserved[28]
 FRAME_HDR_STRUCT = struct.Struct("<IIIIIIIQ28s")
 
@@ -74,6 +74,10 @@ class SteamVRBridge:
         buttons: int = 0,
         recenter_seq: int = 0,
         ipd_m: float = 0.064,
+        px: float = 0.0,
+        py: float = 0.0,
+        pz: float = 0.0,
+        has_6dof: bool = False,
     ) -> None:
         self.open()
         assert self._pose_mm is not None
@@ -88,7 +92,11 @@ class SteamVRBridge:
             buttons & 0xFFFFFFFF,
             recenter_seq & 0xFFFFFFFF,
             float(ipd_m),
-            b"\x00" * 28,
+            float(px),
+            float(py),
+            float(pz),
+            1 if has_6dof else 0,
+            b"\x00" * 12,
         )
         self._pose_mm.seek(0)
         self._pose_mm.write(packed)

@@ -143,6 +143,47 @@ void main() {
 }
 """
 
+OVERLAY_FRAG = """
+#version 330 core
+uniform sampler2D u_peek_tex;
+uniform int u_peek_active;
+uniform int u_eye_index;
+uniform float u_boundary_warn;
+in vec2 v_ndc;
+out vec4 frag_color;
+
+void main() {
+    vec3 col = vec3(0.0);
+    float alpha = 0.0;
+
+    if (u_peek_active == 1) {
+        float conv = (u_eye_index == 0) ? 0.016 : -0.016;
+        float hw = 0.56;
+        float hh = 0.45;
+        vec2 dx = vec2(abs(v_ndc.x - conv), abs(v_ndc.y));
+        if (dx.x <= hw && dx.y <= hh) {
+            float border = max(step(hw - 0.014, dx.x), step(hh - 0.014, dx.y));
+            vec2 puv = vec2((v_ndc.x - conv) / (2.0 * hw) + 0.5, 0.5 - v_ndc.y / (2.0 * hh));
+            col = mix(texture(u_peek_tex, puv).rgb, vec3(0.22, 0.90, 1.0), border);
+            alpha = 0.94;
+        } else {
+            col = vec3(0.0);
+            alpha = 0.58;
+        }
+    }
+
+    if (u_boundary_warn > 0.01) {
+        float edge = smoothstep(0.55, 1.04, length(v_ndc));
+        float b_alpha = edge * 0.48 * u_boundary_warn;
+        col = mix(col, vec3(1.0, 0.36, 0.08), clamp(b_alpha / max(0.001, alpha + b_alpha), 0.0, 1.0));
+        alpha = max(alpha, b_alpha);
+    }
+
+    if (alpha < 0.005) discard;
+    frag_color = vec4(col, alpha);
+}
+"""
+
 GRID_VERT = """
 #version 330 core
 const vec2 POS[3] = vec2[](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
@@ -493,6 +534,10 @@ class StereoTestRenderer:
         self.sub_active = False
         self._sub_tex_w = 0
         self._sub_tex_h = 0
+        self.peek_active = False
+        self._peek_tex_w = 0
+        self._peek_tex_h = 0
+        self.boundary_warn = 0.0
         self._media_is_yuv = False
         self._media_tex_w = 0
         self._media_tex_h = 0
@@ -523,6 +568,7 @@ class StereoTestRenderer:
         self.sphere_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=SPHERE_FRAG)
         self.mtp_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=MTP_FRAG)
         self.sub_prog = self.ctx.program(vertex_shader=SUB_VERT, fragment_shader=SUB_FRAG)
+        self.overlay_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=OVERLAY_FRAG)
 
         cube_vbo = self.ctx.buffer(_cube_mesh().tobytes())
         floor_vbo = self.ctx.buffer(_floor_mesh().tobytes())
@@ -536,13 +582,15 @@ class StereoTestRenderer:
         self.quad_sphere_vao = self.ctx.vertex_array(self.sphere_prog, [])
         self.quad_mtp_vao = self.ctx.vertex_array(self.mtp_prog, [])
         self.quad_sub_vao = self.ctx.vertex_array(self.sub_prog, [])
+        self.quad_overlay_vao = self.ctx.vertex_array(self.overlay_prog, [])
 
-        # Lazy-allocated external media/desktop/subtitle GPU textures
+        # Lazy-allocated external media/desktop/subtitle/peek GPU textures
         self.media_bgra_tex: moderngl.Texture | None = None
         self.media_y_tex: moderngl.Texture | None = None
         self.media_u_tex: moderngl.Texture | None = None
         self.media_v_tex: moderngl.Texture | None = None
         self.sub_rgba_tex: moderngl.Texture | None = None
+        self.peek_rgb_tex: moderngl.Texture | None = None
 
         # Static room landmarks + cardinal beacons for obvious orientation cues
         self.pillars = []
@@ -731,6 +779,43 @@ class StereoTestRenderer:
     def clear_subtitle(self) -> None:
         self.sub_active = False
 
+    def upload_peek_rgb(self, width: int, height: int, rgb_bytes: bytes) -> None:
+        """Upload laptop webcam RGB24 passthrough frame cleanly."""
+        if not rgb_bytes:
+            self.peek_active = False
+            return
+        if self.peek_rgb_tex is None or self._peek_tex_w != width or self._peek_tex_h != height:
+            if self.peek_rgb_tex is not None:
+                self.peek_rgb_tex.release()
+            self.peek_rgb_tex = self.ctx.texture((width, height), 3)
+            self.peek_rgb_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            self.peek_rgb_tex.repeat_x = False
+            self.peek_rgb_tex.repeat_y = False
+            self._peek_tex_w = width
+            self._peek_tex_h = height
+        self.peek_rgb_tex.write(rgb_bytes)
+        self.peek_active = True
+
+    def clear_peek(self) -> None:
+        self.peek_active = False
+
+    def _draw_safety_peek_for_eye(self, eye_index: int) -> None:
+        show_peek = self.peek_active and self.peek_rgb_tex is not None
+        if not show_peek and self.boundary_warn <= 0.01:
+            return
+        self.ctx.enable(moderngl.BLEND)
+        self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
+        if show_peek and self.peek_rgb_tex is not None:
+            self.peek_rgb_tex.use(location=5)
+            self.overlay_prog["u_peek_tex"].value = 5
+            self.overlay_prog["u_peek_active"].value = 1
+        else:
+            self.overlay_prog["u_peek_active"].value = 0
+        self.overlay_prog["u_boundary_warn"].value = float(max(0.0, min(1.0, self.boundary_warn)))
+        self.overlay_prog["u_eye_index"].value = eye_index
+        self.quad_overlay_vao.render(moderngl.TRIANGLES, vertices=3)
+        self.ctx.disable(moderngl.BLEND)
+
     def _draw_sub_for_eye(self, eye_index: int) -> None:
         if not self.sub_active or self.sub_rgba_tex is None:
             return
@@ -783,8 +868,9 @@ class StereoTestRenderer:
         t_sec: float,
         y_out: bytearray | memoryview,
         uv_out: bytearray | memoryview,
+        pos_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
     ) -> None:
-        """Render left + right eye SBS frame for `quat` and write NV12 planes into buffers."""
+        """Render left + right eye SBS frame for `(quat, pos_xyz)` and write NV12 planes."""
         qw, qx, qy, qz = quat
         half_ipd = self.ipd_m * 0.5
 
@@ -809,31 +895,41 @@ class StereoTestRenderer:
                 self.ctx.viewport = (eye_idx * self.eye_w, 0, self.eye_w, self.height)
                 self._draw_sphere_for_eye(head_rot, eye_idx)
                 self._draw_sub_for_eye(eye_idx)
+                self._draw_safety_peek_for_eye(eye_idx)
                 if self.show_grid:
                     self._draw_grid_for_eye(eye_idx)
         else:
             self.ctx.enable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)
+            px, py, pz = pos_xyz
             # Left eye
             self.ctx.viewport = (0, 0, self.eye_w, self.height)
             if self.content_mode == "cinema":
                 self.cinema_prog["u_eye_index"].value = 0
                 self.cinema_prog["u_stereo_mode"].value = self.cinema_stereo
-            self._draw_scene_for_eye(quat_to_view_mat4(qw, qx, qy, qz, eye_offset_x=-half_ipd), t_sec)
+            self._draw_scene_for_eye(
+                quat_to_view_mat4(qw, qx, qy, qz, eye_offset_x=-half_ipd, pos_x=px, pos_y=py, pos_z=pz),
+                t_sec,
+            )
+            self.ctx.disable(moderngl.DEPTH_TEST)
+            self._draw_safety_peek_for_eye(0)
             if self.show_grid:
-                self.ctx.disable(moderngl.DEPTH_TEST)
                 self._draw_grid_for_eye(0)
-                self.ctx.enable(moderngl.DEPTH_TEST)
+            self.ctx.enable(moderngl.DEPTH_TEST)
 
             # Right eye
             self.ctx.viewport = (self.eye_w, 0, self.eye_w, self.height)
             if self.content_mode == "cinema":
                 self.cinema_prog["u_eye_index"].value = 1
                 self.cinema_prog["u_stereo_mode"].value = self.cinema_stereo
-            self._draw_scene_for_eye(quat_to_view_mat4(qw, qx, qy, qz, eye_offset_x=half_ipd), t_sec)
+            self._draw_scene_for_eye(
+                quat_to_view_mat4(qw, qx, qy, qz, eye_offset_x=half_ipd, pos_x=px, pos_y=py, pos_z=pz),
+                t_sec,
+            )
+            self.ctx.disable(moderngl.DEPTH_TEST)
+            self._draw_safety_peek_for_eye(1)
             if self.show_grid:
-                self.ctx.disable(moderngl.DEPTH_TEST)
                 self._draw_grid_for_eye(1)
-                self.ctx.enable(moderngl.DEPTH_TEST)
+            self.ctx.enable(moderngl.DEPTH_TEST)
 
         # Convert RGBA -> NV12 (Y + interleaved UV) on GPU
         self.ctx.disable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)

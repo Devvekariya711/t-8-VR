@@ -586,6 +586,11 @@ private:
                     static_cast<double>(shmPose.qy),
                     static_cast<double>(shmPose.qz),
                 };
+                if ((shmPose.pos_flags & 1u) != 0u) {
+                    pose.vecPosition[0] += static_cast<double>(shmPose.px);
+                    pose.vecPosition[1] += static_cast<double>(shmPose.py);
+                    pose.vecPosition[2] += static_cast<double>(shmPose.pz);
+                }
             }
             if (objectId_ != vr::k_unTrackedDeviceIndexInvalid && vr::VRServerDriverHost()) {
                 vr::VRServerDriverHost()->TrackedDevicePoseUpdated(objectId_, pose, sizeof(pose));
@@ -710,10 +715,13 @@ public:
             const double r02 = 2.0 * (x * z + w * y);
             const double r12 = 2.0 * (y * z - w * x);
             const double r22 = 1.0 - 2.0 * (x * x + y * y);
+            const double hpx = ((shm.pos_flags & 1u) != 0u) ? static_cast<double>(shm.px) : 0.0;
+            const double hpy = ((shm.pos_flags & 1u) != 0u) ? static_cast<double>(shm.py) : 0.0;
+            const double hpz = ((shm.pos_flags & 1u) != 0u) ? static_cast<double>(shm.pz) : 0.0;
             const double lx = 0.06, ly = -0.14, lz = -0.35;
-            p.vecPosition[0] = r00 * lx + r01 * ly + r02 * lz;
-            p.vecPosition[1] = 1.60 + r10 * lx + r11 * ly + r12 * lz;
-            p.vecPosition[2] = r20 * lx + r21 * ly + r22 * lz;
+            p.vecPosition[0] = hpx + r00 * lx + r01 * ly + r02 * lz;
+            p.vecPosition[1] = 1.60 + hpy + r10 * lx + r11 * ly + r12 * lz;
+            p.vecPosition[2] = hpz + r20 * lx + r21 * ly + r22 * lz;
         }
         if (vr::VRServerDriverHost()) {
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(objectId_, p, sizeof(p));
