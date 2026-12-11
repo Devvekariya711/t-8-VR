@@ -38,6 +38,7 @@ from protocol import (
     INPUT_ACTION_CLICK,
     INPUT_ACTION_DICTATE,
     INPUT_ACTION_DOUBLE_CLICK,
+    INPUT_ACTION_GAZE_AUTOHIDE,
     INPUT_ACTION_KB_ACTIVE,
     INPUT_ACTION_KEY_UNICODE,
     INPUT_ACTION_KEY_VK,
@@ -47,6 +48,7 @@ from protocol import (
     INPUT_ACTION_RECENTER,
     INPUT_ACTION_RIGHT_CLICK,
     INPUT_ACTION_SCROLL,
+    INPUT_ACTION_THEATER_MODE,
     INPUT_ACTION_THERMAL_HINT,
     INPUT_MAGIC,
     INPUT_STRUCT,
@@ -145,6 +147,8 @@ class ContentState:
     cycle_media_layout_req: bool = False
     gaze_enabled: bool = True
     gaze_follow: bool = True
+    auto_hide_gaze: bool = True
+    theater_mode: bool = False
     pc_sharpen: float = 0.0
     thermal_fps_cap: int = 0
     kb_active: bool = False
@@ -467,6 +471,24 @@ def handle_input_packet(
             else:
                 content.peek_enabled = not content.peek_enabled
             print(f"[peek] webcam passthrough -> {'ON' if content.peek_enabled else 'OFF'}")
+            return
+        if pkt.action == INPUT_ACTION_THEATER_MODE:
+            if pkt.flags == 1:
+                content.theater_mode = True
+            elif pkt.flags == 2:
+                content.theater_mode = False
+            else:
+                content.theater_mode = not content.theater_mode
+            print(f"[cinema] theater lights void -> {'ON' if content.theater_mode else 'OFF'}")
+            return
+        if pkt.action == INPUT_ACTION_GAZE_AUTOHIDE:
+            if pkt.flags == 1:
+                content.auto_hide_gaze = True
+            elif pkt.flags == 2:
+                content.auto_hide_gaze = False
+            else:
+                content.auto_hide_gaze = not content.auto_hide_gaze
+            print(f"[gaze] movie stillness auto-hide -> {'ON' if content.auto_hide_gaze else 'OFF'}")
             return
         if pkt.action == INPUT_ACTION_BUTTON_STATE:
             content.sv_buttons = pkt.flags & 0x0F
@@ -843,6 +865,20 @@ def _stdin_control_loop(
             with content_lock:
                 content.recenter_6dof_req = True
             print("[calib] center requested via ctrl")
+        elif verb == "THEATER":
+            parsed_bool = _parse_ctrl_bool(arg)
+            if parsed_bool is None:
+                continue
+            with content_lock:
+                content.theater_mode = parsed_bool
+            print(f"[cinema] theater lights void -> {'ON' if parsed_bool else 'OFF'}")
+        elif verb == "AUTOHIDE":
+            parsed_bool = _parse_ctrl_bool(arg)
+            if parsed_bool is None:
+                continue
+            with content_lock:
+                content.auto_hide_gaze = parsed_bool
+            print(f"[gaze] movie stillness auto-hide -> {'ON' if parsed_bool else 'OFF'}")
 
 
 def _keyboard_calib_loop(
@@ -863,7 +899,7 @@ def _keyboard_calib_loop(
         return
 
     print(
-        "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR [5]=MTP | [G]=Gaze [S]=PC Sharpen [P]=Mirror [L]=Subs | "
+        "[keys]  [1]=Room [2]=Desktop [3]=Media [4]=SteamVR [5]=MTP | [G]=Gaze [B]=Theater [S]=PC Sharpen [P]=Mirror [L]=Subs | "
         "[F]=Format [[/]]=Arc [Space]=Pause [,/.]=Seek | [R]=Center [H]=OpenTrack"
     )
     while not stop_ev.is_set():
@@ -878,7 +914,7 @@ def _keyboard_calib_loop(
         else:
             key = ch.decode("ascii", errors="ignore").lower()
 
-        if key in ("1", "2", "3", "4", "5", "6", "g", "s", "p", "l", "n", "f", "[", "]", " ", ",", ".", "h"):
+        if key in ("1", "2", "3", "4", "5", "6", "g", "b", "s", "p", "l", "n", "f", "[", "]", " ", ",", ".", "h"):
             if key == "h":
                 on = opentrack.toggle()
                 print(f"[opentrack] UDP {opentrack.host}:{opentrack.port} -> {'ON' if on else 'OFF'}")
@@ -902,6 +938,9 @@ def _keyboard_calib_loop(
                 elif key == "g":
                     content.gaze_enabled = not content.gaze_enabled
                     print(f"[gaze] hands-free gaze clicker -> {'ON' if content.gaze_enabled else 'OFF'}")
+                elif key == "b":
+                    content.theater_mode = not content.theater_mode
+                    print(f"[cinema] theater lights void -> {'ON' if content.theater_mode else 'OFF'}")
                 elif key == "s":
                     content.pc_sharpen = 0.0 if content.pc_sharpen > 0.05 else 0.45
                     print(f"[clarity] PC pre-encode sharpen -> {content.pc_sharpen:.2f} (compare with phone post-decode CAS)")
@@ -1413,6 +1452,8 @@ def run_server(
                 desk_layout = content.desktop_layout
                 gaze_on = content.gaze_enabled
                 gaze_follow = content.gaze_follow
+                auto_hide_gaze = content.auto_hide_gaze
+                theater_on = content.theater_mode
                 kb_open = content.kb_active
                 subs_on = content.subs_enabled
                 want_mirror = content.mirror_enabled
@@ -1438,7 +1479,10 @@ def run_server(
                 spectator_mirror.stop()
 
             gaze.enabled = gaze_on
-            renderer.gaze_active = False
+            gaze.auto_hide_enabled = auto_hide_gaze
+            gaze.theater_mode = theater_on
+            renderer.theater_mode = theater_on
+            renderer.gaze_active = 0.0
 
             with pose_lock:
                 seq_id = pose.seq_id
@@ -1499,7 +1543,7 @@ def run_server(
                     follow_cursor=gaze_follow and not kb_open,
                 )
                 renderer.gaze_uv = (hit.u, hit.v)
-                renderer.gaze_active = hit.hit and gaze_on and not kb_open
+                renderer.gaze_active = float(gaze.cursor_alpha) if (hit.hit and gaze_on and not kb_open) else 0.0
             elif cur_mode == "steamvr":
                 sv_frame = steamvr.read_latest_frame()
                 if sv_frame is None:

@@ -318,13 +318,14 @@ void main() {
         rgb = mix(rgb, sub.rgb, sub.a);
     }
 
-    if (u_gaze_active > 0.5) {
+    if (u_gaze_active > 0.01) {
         vec2 d = (v_tex_uv - u_gaze_uv) * vec2(1.777, 1.0);
         float dist = length(d);
         float ring = smoothstep(0.012, 0.009, dist) * smoothstep(0.005, 0.007, dist);
         float dot_c = smoothstep(0.0045, 0.002, dist);
-        rgb = mix(rgb, vec3(0.15, 0.92, 1.0), ring * 0.9);
-        rgb = mix(rgb, vec3(1.0), dot_c * 0.95);
+        float ga = clamp(u_gaze_active, 0.0, 1.0);
+        rgb = mix(rgb, vec3(0.15, 0.92, 1.0), ring * 0.9 * ga);
+        rgb = mix(rgb, vec3(1.0), dot_c * 0.95 * ga);
     }
     frag_color = vec4(rgb, 1.0);
 }
@@ -529,7 +530,8 @@ class StereoTestRenderer:
         self.screen_distance_m = 2.2
         self.src_aspect = 16.0 / 9.0
         self.gaze_uv = (0.5, 0.5)
-        self.gaze_active = False
+        self.gaze_active: float | bool = 0.0
+        self.theater_mode = False
         self.pc_sharpen = 0.0
         self.sub_active = False
         self._sub_tex_w = 0
@@ -612,10 +614,12 @@ class StereoTestRenderer:
         view = np.array(view_col_major, dtype=np.float32).reshape((4, 4)).T
         vp = self.proj @ view
 
-        # Floor grid (dimmed in theater cinema mode to minimize OLED power & distractions)
+        # Floor grid (dimmed in theater cinema mode, pure OLED black in Theater void)
         floor_model = np.eye(4, dtype=np.float32)
         self.scene_prog["u_is_floor"].value = 1
-        self.scene_prog["u_floor_brightness"].value = 1.0 if self.content_mode == "scene" else 0.25
+        self.scene_prog["u_floor_brightness"].value = (
+            1.0 if self.content_mode == "scene" else (0.0 if self.theater_mode else 0.25)
+        )
         self.scene_prog["u_model"].write(floor_model.T.tobytes())
         self.scene_prog["u_mvp"].write((vp @ floor_model).T.tobytes())
         self.floor_vao.render(moderngl.TRIANGLES)
@@ -636,7 +640,7 @@ class StereoTestRenderer:
             self.cinema_prog["u_height_m"].value = height_m
             self.cinema_prog["u_center_y"].value = 1.65
             self.cinema_prog["u_gaze_uv"].value = self.gaze_uv
-            self.cinema_prog["u_gaze_active"].value = 1.0 if self.gaze_active else 0.0
+            self.cinema_prog["u_gaze_active"].value = float(max(0.0, min(1.0, float(self.gaze_active))))
             self.cinema_prog["u_sharpen"].value = float(max(0.0, min(1.0, self.pc_sharpen)))
             if self.sub_active and self.sub_rgba_tex is not None:
                 self.sub_rgba_tex.use(location=4)

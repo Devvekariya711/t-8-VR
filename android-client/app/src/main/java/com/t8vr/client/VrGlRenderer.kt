@@ -48,12 +48,20 @@ class VrGlRenderer(
     @Volatile var drawSubmitMs = 0f
 
     val keyboardOverlay = VrKeyboardOverlay()
+    val spatialOverlay = SpatialSystemOverlay()
     var onKeyboardOutcome: ((VrKeyboardOverlay.KeyOutcome) -> Unit)? = null
+    var onSpatialAction: ((SpatialSystemOverlay.Action) -> Unit)? = null
     private val kbAnchorPose = floatArrayOf(1f, 0f, 0f, 0f)
     private val kbRelRot = FloatArray(9)
     @Volatile private var kbAnchorPending = false
     private var kbTexId = 0
     private var kbUploadedVersion = -1
+
+    private val uiAnchorPose = floatArrayOf(1f, 0f, 0f, 0f)
+    private val uiRelRot = FloatArray(9)
+    @Volatile private var uiAnchorPending = false
+    private var uiTexId = 0
+    private var uiUploadedVersion = -1
 
     private var surfaceTexture: SurfaceTexture? = null
     private var videoSurface: Surface? = null
@@ -84,6 +92,15 @@ class VrGlRenderer(
     private var uKbRelRotLoc = -1
     private var uKbAimLoc = -1
     private var uKbDwellLoc = -1
+    private var uUiTexLoc = -1
+    private var uUiEnabledLoc = -1
+    private var uUiInteractiveLoc = -1
+    private var uUiRelRotLoc = -1
+    private var uUiAimLoc = -1
+    private var uUiDwellLoc = -1
+    private var uUiScaleLoc = -1
+    private var uUiAlphaLoc = -1
+    private var uUiParentDimLoc = -1
 
     private var viewW = 2340
     private var viewH = 1080
@@ -139,6 +156,17 @@ class VrGlRenderer(
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, keyboardOverlay.bitmap, 0)
         kbUploadedVersion = keyboardOverlay.textureVersion
 
+        val uiIds = IntArray(1)
+        GLES30.glGenTextures(1, uiIds, 0)
+        uiTexId = uiIds[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uiTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, spatialOverlay.bitmap, 0)
+        uiUploadedVersion = spatialOverlay.textureVersion
+
         program = buildProgram(VERT_SRC, FRAG_SRC)
         uStMatrixLoc = GLES30.glGetUniformLocation(program, "u_st_matrix")
         uEyeIndexLoc = GLES30.glGetUniformLocation(program, "u_eye_index")
@@ -163,6 +191,15 @@ class VrGlRenderer(
         uKbRelRotLoc = GLES30.glGetUniformLocation(program, "u_kb_rel_rot")
         uKbAimLoc = GLES30.glGetUniformLocation(program, "u_kb_aim")
         uKbDwellLoc = GLES30.glGetUniformLocation(program, "u_kb_dwell")
+        uUiTexLoc = GLES30.glGetUniformLocation(program, "u_ui_tex")
+        uUiEnabledLoc = GLES30.glGetUniformLocation(program, "u_ui_enabled")
+        uUiInteractiveLoc = GLES30.glGetUniformLocation(program, "u_ui_interactive")
+        uUiRelRotLoc = GLES30.glGetUniformLocation(program, "u_ui_rel_rot")
+        uUiAimLoc = GLES30.glGetUniformLocation(program, "u_ui_aim")
+        uUiDwellLoc = GLES30.glGetUniformLocation(program, "u_ui_dwell")
+        uUiScaleLoc = GLES30.glGetUniformLocation(program, "u_ui_scale")
+        uUiAlphaLoc = GLES30.glGetUniformLocation(program, "u_ui_alpha")
+        uUiParentDimLoc = GLES30.glGetUniformLocation(program, "u_ui_parent_dim")
 
         videoSurface?.release()
         val surf = Surface(st)
@@ -179,6 +216,14 @@ class VrGlRenderer(
         kbAnchorPending = true
         keyboardOverlay.resetHover(SystemClock.uptimeMillis())
         keyboardOverlay.visible = true
+    }
+
+    fun anchorSpatialUi() {
+        uiAnchorPending = true
+    }
+
+    fun triggerSpatialHover(nowMs: Long = SystemClock.uptimeMillis()): SpatialSystemOverlay.Action? {
+        return spatialOverlay.onPointerUp(nowMs)
     }
 
     fun closeKeyboard() {
@@ -240,7 +285,7 @@ class VrGlRenderer(
                 deltaRot,
             )
         } else {
-            if (keyboardOverlay.visible) {
+            if (keyboardOverlay.visible || spatialOverlay.isVisibleInGl) {
                 imuTracker.getLatestPose(nowPose)
             }
             deltaRot[0] = 1f; deltaRot[1] = 0f; deltaRot[2] = 0f
@@ -248,6 +293,7 @@ class VrGlRenderer(
             deltaRot[6] = 0f; deltaRot[7] = 0f; deltaRot[8] = 1f
         }
 
+        val nowMs = SystemClock.uptimeMillis()
         val kbVis = keyboardOverlay.visible
         var kbAimU = 0.5f
         var kbAimV = 0.5f
@@ -265,7 +311,6 @@ class VrGlRenderer(
                 nowPose[0], nowPose[1], nowPose[2], nowPose[3],
                 kbRelRot,
             )
-            val nowMs = SystemClock.uptimeMillis()
             val (au, av, onPanel) = keyboardOverlay.computeAimFromRelRot(kbRelRot)
             kbAimU = au
             kbAimV = av
@@ -282,6 +327,51 @@ class VrGlRenderer(
             }
         }
 
+        val uiVis = spatialOverlay.isVisibleInGl
+        val uiInteractive = spatialOverlay.isInteractive
+        var uiAimU = 0.5f
+        var uiAimV = 0.5f
+        var uiDwellProg = 0f
+        if (uiVis) {
+            if (uiAnchorPending || !uiInteractive) {
+                uiAnchorPose[0] = nowPose[0]
+                uiAnchorPose[1] = nowPose[1]
+                uiAnchorPose[2] = nowPose[2]
+                uiAnchorPose[3] = nowPose[3]
+                uiAnchorPending = false
+            }
+            QuatMath.computeAtwDeltaMat3(
+                uiAnchorPose[0], uiAnchorPose[1], uiAnchorPose[2], uiAnchorPose[3],
+                nowPose[0], nowPose[1], nowPose[2], nowPose[3],
+                uiRelRot,
+            )
+            // Keep urgent disconnect recovery screen gently recoverable if user looks > 45 deg away.
+            if (spatialOverlay.mode == SpatialSystemOverlay.OverlayMode.DISCONNECT && -uiRelRot[8] < 0.70f) {
+                uiAnchorPose[0] = nowPose[0]
+                uiAnchorPose[1] = nowPose[1]
+                uiAnchorPose[2] = nowPose[2]
+                uiAnchorPose[3] = nowPose[3]
+                QuatMath.computeAtwDeltaMat3(
+                    uiAnchorPose[0], uiAnchorPose[1], uiAnchorPose[2], uiAnchorPose[3],
+                    nowPose[0], nowPose[1], nowPose[2], nowPose[3],
+                    uiRelRot,
+                )
+            }
+            val (uau, uav, onUi) = spatialOverlay.computeAimFromRelRot(uiRelRot)
+            uiAimU = uau
+            uiAimV = uav
+            val (uProg, uiAct) = spatialOverlay.update(uau, uav, onUi, nowMs)
+            uiDwellProg = uProg
+            if (uiAct != null) {
+                onSpatialAction?.invoke(uiAct)
+            }
+            if (spatialOverlay.textureVersion != uiUploadedVersion) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uiTexId)
+                GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, spatialOverlay.bitmap)
+                uiUploadedVersion = spatialOverlay.textureVersion
+            }
+        }
+
         val drawT0 = System.nanoTime()
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -290,10 +380,13 @@ class VrGlRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glUniform1i(uTexLoc, 0)
-        // Always bind u_kb_tex to unit 1 so sampler2D never collides with samplerExternalOES on unit 0.
+        // Always bind u_kb_tex (unit 1) and u_ui_tex (unit 2) so sampler2D never collides with samplerExternalOES (unit 0).
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, kbTexId)
         GLES30.glUniform1i(uKbTexLoc, 1)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uiTexId)
+        GLES30.glUniform1i(uUiTexLoc, 2)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
         GLES30.glUniform1i(uAtwEnabledLoc, if (atwEnabled) 1 else 0)
@@ -333,6 +426,23 @@ class VrGlRenderer(
             GLES30.glUniformMatrix3fv(uKbRelRotLoc, 1, false, kbRelRot, 0)
             GLES30.glUniform2f(uKbAimLoc, kbAimU, kbAimV)
             GLES30.glUniform1f(uKbDwellLoc, kbDwellProg)
+        }
+        GLES30.glUniform1i(uUiEnabledLoc, if (uiVis) 1 else 0)
+        GLES30.glUniform1i(uUiInteractiveLoc, if (uiInteractive) 1 else 0)
+        if (uiVis) {
+            val uiAlpha = spatialOverlay.panelAlpha
+            val parentDim = if (uiInteractive) (1.0f - 0.35f * spatialOverlay.panelAlpha) else 1.0f
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uiTexId)
+            GLES30.glUniform1i(uUiTexLoc, 2)
+            GLES30.glUniformMatrix3fv(uUiRelRotLoc, 1, false, uiRelRot, 0)
+            GLES30.glUniform2f(uUiAimLoc, uiAimU, uiAimV)
+            GLES30.glUniform1f(uUiDwellLoc, uiDwellProg)
+            GLES30.glUniform1f(uUiScaleLoc, spatialOverlay.panelScale)
+            GLES30.glUniform1f(uUiAlphaLoc, uiAlpha)
+            GLES30.glUniform1f(uUiParentDimLoc, parentDim)
+        } else {
+            GLES30.glUniform1f(uUiParentDimLoc, 1.0f)
         }
 
         quadBuf.position(0)
@@ -462,6 +572,15 @@ uniform int u_kb_enabled;
 uniform mat3 u_kb_rel_rot;
 uniform vec2 u_kb_aim;
 uniform float u_kb_dwell;
+uniform sampler2D u_ui_tex;
+uniform int u_ui_enabled;
+uniform int u_ui_interactive;
+uniform mat3 u_ui_rel_rot;
+uniform vec2 u_ui_aim;
+uniform float u_ui_dwell;
+uniform float u_ui_scale;
+uniform float u_ui_alpha;
+uniform float u_ui_parent_dim;
 
 in vec2 v_ndc;
 out vec4 frag_color;
@@ -585,6 +704,44 @@ void main() {
     }
 
     col.rgb = applyColorBlind(col.rgb, u_cb_mode);
+    col.rgb *= u_ui_parent_dim;
+
+    // World-locked visionOS-style Glass System UI (Control Center, Optics, Disconnect Recovery, Rim Alerts)
+    if (u_ui_enabled == 1) {
+        vec2 p_ui = p_base;
+        if (u_lens_warp_enabled == 1) {
+            p_ui *= dist_scale;
+        }
+        p_ui /= max(u_zoom, 0.25);
+        vec3 ray_now = normalize(vec3(p_ui.x * u_tan_view.x, p_ui.y * u_tan_view.y, -1.0));
+        vec3 udir = u_ui_rel_rot * ray_now;
+        if (udir.z < -0.05) {
+            vec2 hit_xy = udir.xy / (-udir.z);
+            float sc = max(u_ui_scale, 0.35);
+            vec2 ui_uv = vec2(
+                0.5 + (hit_xy.x / (0.5206 * sc)) * 0.5,
+                0.5 - ((hit_xy.y - 0.03) / (0.2928 * sc)) * 0.5
+            );
+            if (ui_uv.x >= 0.0 && ui_uv.x <= 1.0 && ui_uv.y >= 0.0 && ui_uv.y <= 1.0) {
+                vec4 ucol = texture(u_ui_tex, ui_uv);
+                float ua = ucol.a * u_ui_alpha;
+                col.rgb = mix(col.rgb, ucol.rgb, ua);
+
+                if (u_ui_interactive == 1) {
+                    vec2 ud = (ui_uv - u_ui_aim) * vec2(1.7778, 1.0);
+                    float udist = length(ud);
+                    float udot = smoothstep(0.010, 0.0055, udist);
+                    col.rgb = mix(col.rgb, vec3(1.0), udot * 0.96 * u_ui_alpha);
+                    if (u_ui_dwell > 0.01) {
+                        float uring = smoothstep(0.025, 0.020, udist) * smoothstep(0.013, 0.017, udist);
+                        float uang = atan(ud.y, ud.x) + 3.14159265;
+                        float ufill = step(uang, u_ui_dwell * 6.2831853);
+                        col.rgb = mix(col.rgb, vec3(0.36, 0.88, 1.0), uring * ufill * 0.96 * u_ui_alpha);
+                    }
+                }
+            }
+        }
+    }
 
     // World-locked stereoscopic Gaze / Dwell Keyboard overlay
     if (u_kb_enabled == 1) {

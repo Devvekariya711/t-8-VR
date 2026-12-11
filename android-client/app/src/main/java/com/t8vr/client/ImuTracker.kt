@@ -38,7 +38,9 @@ class ImuTracker(
     private var qy = 0f
     private var qz = 0f
 
-    // Yaw recenter offset quaternion (rotation around +Y world axis)
+    @Volatile var reclineEnabled: Boolean = false
+
+    // Yaw (plus optional Recline pitch) recenter offset quaternion (applied as offsetQ * q)
     private var yw = 1f
     private var yx = 0f
     private var yy = 0f
@@ -137,16 +139,15 @@ class ImuTracker(
         }
     }
 
-    fun recenterYaw() {
+    fun recenterYaw() = recenterView(includePitch = reclineEnabled)
+
+    fun recenterView(includePitch: Boolean = false) {
         synchronized(lock) {
-            val fwdX = 2f * (qx * qz + qw * qy)
-            val fwdZ = 1f - 2f * (qx * qx + qy * qy)
-            val yaw = atan2(fwdX, fwdZ)
-            val half = -yaw * 0.5f
-            yw = cos(half)
-            yx = 0f
-            yy = sin(half)
-            yz = 0f
+            val offset = computeRecenterOffset(qw, qx, qy, qz, includePitch)
+            yw = offset[0]
+            yx = offset[1]
+            yy = offset[2]
+            yz = offset[3]
             filtInitialized = false
             publishOutputLocked(0.002f)
         }
@@ -337,6 +338,44 @@ class ImuTracker(
         if (fn > 1e-6f) {
             val inv = 1f / fn
             outW = fw * inv; outX = fx * inv; outY = fy * inv; outZ = fz * inv
+        }
+    }
+
+    companion object {
+        /** Compute unit quaternion offset centering yaw, and optionally pitch for reclined viewing. */
+        fun computeRecenterOffset(
+            qw: Float,
+            qx: Float,
+            qy: Float,
+            qz: Float,
+            includePitch: Boolean,
+        ): FloatArray {
+            val fwdX = 2f * (qx * qz + qw * qy)
+            val fwdZ = 1f - 2f * (qx * qx + qy * qy)
+            val yaw = atan2(fwdX, fwdZ)
+            val halfY = -yaw * 0.5f
+            val cy = cos(halfY)
+            val sy = sin(halfY)
+            if (!includePitch) {
+                return floatArrayOf(cy, 0f, sy, 0f)
+            }
+            // Rotate q by qYaw = (cy, 0, sy, 0) first, then cancel pitch around +X while preserving horizon roll.
+            val w1 = cy * qw - sy * qy
+            val x1 = cy * qx + sy * qz
+            val y1 = cy * qy + sy * qw
+            val z1 = cy * qz - sy * qx
+            val pitchY = -2f * (y1 * z1 - w1 * x1)
+            val pitchZ = 1f - 2f * (x1 * x1 + y1 * y1)
+            val pitch = atan2(pitchY, pitchZ)
+            val halfP = -pitch * 0.5f
+            val cp = cos(halfP)
+            val sp = sin(halfP)
+            val ow = cp * cy
+            val ox = sp * cy
+            val oy = cp * sy
+            val oz = sp * sy
+            val norm = sqrt(ow * ow + ox * ox + oy * oy + oz * oz).coerceAtLeast(1e-6f)
+            return floatArrayOf(ow / norm, ox / norm, oy / norm, oz / norm)
         }
     }
 }

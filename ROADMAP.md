@@ -83,6 +83,19 @@ Before adding new tracking or shader features, validate the two unmeasured/untes
 
 ---
 
+## Spatial Glass UI & Ergonomics (Phase 1 P0 — *Implemented `Dec 11, 2026`*)
+
+- **Cinema Ergonomics (`gaze_input.py`, `stereo_renderer.py`, `protocol.py`, `server.py`):**
+  - Head-stillness desktop cursor auto-hide (`2.0 s` idle, `1.0 s` in Theater mode) with smooth reticle fade (`1.0 -> 0.0`) and deliberate-motion (`>= 0.012` UV) or tap/scroll wake (`INPUT_ACTION_GAZE_AUTOHIDE = 16`, `AUTOHIDE` stdin control).
+  - Lights-out **Theater Black** void (`u_floor_brightness = 0.0`) via console hotkey `[B]`, `THEATER` stdin command, or `INPUT_ACTION_THEATER_MODE = 15`.
+- **VisionOS-Inspired Design Tokens & Stereo Glass System (`SpatialUiTokens.kt`, `SpatialSystemOverlay.kt`, `PhoneSetupSheet.kt`, `VrGlRenderer.kt`, `ImuTracker.kt`, `MainActivity.kt`):**
+  - `1280×720` (`~55°` FOV @ `2 m`) stereoscopically rendered glass overlays bound cleanly on GLES texture unit `2`, driven by interruptible critically-damped `UiSpring` (`dampingRatio=1.0`, `0.28–0.30 s`) and subtle procedural `UiSoundEngine` PCM cues.
+  - Phone-rendered **Disconnect / Reconnecting Recovery Card** (`Retry`, `Use USB / Use Wi-Fi`, `Setup`, `Center`, `Hide Alert`) plus peripheral top-rim alert banners, `100 ms` hover glow, `0.97×` press scale, and `850 ms` dwell progress ring.
+  - World-anchored **Control Center** (`MENU` bottom button / `VR MENU` inside `KEYBD`) with **Controls**, **Display**, and **Comfort** tabs (`Recline (Bed)` yaw+pitch recentering in `ImuTracker.kt`, `Theater Black`, `Movie Cursor`, `IPD`/`Zoom`/`CAS`/`Brightness`, `Solid Glass`, `Reduce Motion`, `Color-Blind`, `Reset JioDive Fit`).
+  - Non-split flat-screen **Phone Setup Lobby** (`PhoneSetupSheet.kt`) with link switcher, UDP `9946` scan, manual IP/Pair Code input, dwell speed / UI sound / accessibility switches, and a `3 s` JioDive insert countdown (auto-skipped when launched with `--ez auto_enter_vr true` from [pc-host/launcher.py](pc-host/launcher.py)).
+
+---
+
 ## Phase 10 — Future Experiments (Backlog)
 
 - **Lightweight Phone-Camera 6DoF:** Low-FPS/low-heat optical flow or corner tracking when user revisits 6DoF.

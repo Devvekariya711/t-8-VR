@@ -36,6 +36,7 @@ class VrKeyboardOverlay {
         data class Text(val text: String) : KeyOutcome()
         data class VirtualKey(val vkCode: Int, val previewLabel: String) : KeyOutcome()
         data object Dictate : KeyOutcome()
+        data object OpenMenu : KeyOutcome()
         data object Close : KeyOutcome()
     }
 
@@ -95,9 +96,10 @@ class VrKeyboardOverlay {
         val gap = 7f
         val innerW = WIDTH - padX * 2f
 
-        // Header row: [MIC] [DWELL] [PREVIEW STRIP] [CLOSE]
+        // Header row: [MIC] [DWELL] [PREVIEW STRIP] [MENU] [CLOSE]
         addKey("MIC", padX, 12f, 134f, 64f, "Win+H", bg = 0xFF174A5A.toInt(), accent = true)
         addKey("DWELL", 142f, 12f, 272f, 64f, "DWELL:ON", bg = 0xFF1D354A.toInt())
+        addKey("MENU", WIDTH - padX - 246f, 12f, WIDTH - padX - 130f, 64f, "VR MENU", bg = 0xFF1D4E73.toInt(), accent = true)
         addKey("CLOSE", WIDTH - padX - 122f, 12f, WIDTH - padX, 64f, "X CLOSE", bg = 0xFF6B2228.toInt(), accent = true)
 
         fun addCharRow(
@@ -291,6 +293,7 @@ class VrKeyboardOverlay {
         val base = key.id.substringAfter(':', key.id)
         when (base) {
             "MIC" -> return KeyOutcome.Dictate
+            "MENU" -> return KeyOutcome.OpenMenu
             "DWELL" -> {
                 dwellEnabled = !dwellEnabled
                 return null
@@ -356,7 +359,7 @@ class VrKeyboardOverlay {
         canvas.drawRoundRect(panelRect, 18f, 18f, borderPaint)
 
         // Typed preview bar in header
-        val prevRect = RectF(282f, 14f, WIDTH - 144f, 62f)
+        val prevRect = RectF(282f, 14f, WIDTH - 268f, 62f)
         bgPaint.color = 0xFF091018.toInt()
         canvas.drawRoundRect(prevRect, 10f, 10f, bgPaint)
         borderPaint.color = 0xFF284660.toInt()

@@ -309,6 +309,7 @@ class LauncherApp:
                         adb, "shell", "am", "start",
                         "-n", "com.t8vr.client/.MainActivity",
                         "--ez", "use_60hz", use_60,
+                        "--ez", "auto_enter_vr", "true",
                         "--es", "wifi_pin", pair_pin,
                     ],
                     capture_output=True,

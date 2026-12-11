@@ -44,6 +44,8 @@ class NetClient(
     @Volatile var videoConnected = false
     @Volatile var streamMbps = 0f
     @Volatile var jitterMs = 0f
+    @Volatile var statusHint = "Connecting..."
+    @Volatile var authNeeded = false
 
     // Single-slot latest pose mailbox + lossless input event queue
     private val poseLock = Object()
@@ -82,17 +84,22 @@ class NetClient(
         videoConnected = false
     }
 
+    fun reconnectNow() = closeActiveSockets()
+
     fun setTargetHost(newHost: String, newPin: String? = null) {
         val clean = newHost.trim().ifEmpty { Protocol.DEFAULT_HOST }
         val pinChanged = newPin != null && normalizePin(newPin) != normalizePin(authPin)
         if (newPin != null) {
             authPin = newPin.trim()
             authPromptSent = false
+            authNeeded = false
         }
         if (clean == targetHost && !pinChanged) return
         targetHost = clean
         authPromptSent = false
+        authNeeded = false
         jitterMs = 0f
+        statusHint = if (clean == Protocol.DEFAULT_HOST) "Waiting for USB PC..." else "Connecting Wi-Fi $clean..."
         closeActiveSockets()
     }
 
@@ -101,7 +108,9 @@ class NetClient(
         if (normalizePin(clean) == normalizePin(authPin)) return
         authPin = clean
         authPromptSent = false
+        authNeeded = false
         if (targetHost != Protocol.DEFAULT_HOST) {
+            statusHint = "Authenticating Wi-Fi..."
             closeActiveSockets()
         }
     }
@@ -113,6 +122,8 @@ class NetClient(
         if (targetHost == Protocol.DEFAULT_HOST) return true
         val norm = normalizePin(authPin)
         if (norm.isEmpty()) {
+            authNeeded = true
+            statusHint = "Enter PC Wi-Fi Pair Code in Setup"
             if (!authPromptSent) {
                 authPromptSent = true
                 onAuthRequired?.invoke(false)
@@ -152,9 +163,15 @@ class NetClient(
             dis.readFully(resBytes)
             val resBuf = ByteBuffer.wrap(resBytes).order(ByteOrder.LITTLE_ENDIAN)
             val ok = resBuf.int == Protocol.AUTH_RESULT_MAGIC && resBuf.int == 1
-            if (!ok && !authPromptSent) {
-                authPromptSent = true
-                onAuthRequired?.invoke(true)
+            if (ok) {
+                authNeeded = false
+            } else {
+                authNeeded = true
+                statusHint = "Wrong Wi-Fi Pair Code"
+                if (!authPromptSent) {
+                    authPromptSent = true
+                    onAuthRequired?.invoke(true)
+                }
             }
             ok
         } catch (_: Exception) {
@@ -220,6 +237,8 @@ class NetClient(
                     throw IOException("Pose auth failed")
                 }
                 poseConnected = true
+                authNeeded = false
+                statusHint = if (videoConnected) "Connected" else "Waiting for video stream..."
                 onConnectionChanged(poseConnected, videoConnected)
                 val activeSock = sock
                 val out = activeSock.getOutputStream()
@@ -283,6 +302,13 @@ class NetClient(
                 }
             } catch (_: Exception) {
                 poseConnected = false
+                if (!authNeeded) {
+                    statusHint = if (targetHost == Protocol.DEFAULT_HOST) {
+                        "Waiting for USB PC (run server.py)"
+                    } else {
+                        "Wi-Fi link disconnected ($targetHost)"
+                    }
+                }
                 onConnectionChanged(poseConnected, videoConnected)
                 try {
                     Thread.sleep(400)

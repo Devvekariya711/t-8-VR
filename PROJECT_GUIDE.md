@@ -51,6 +51,10 @@
   - Decluttered the Launcher & Android `FIT` drawer by retiring laptop-webcam ArUco `6DoF`/`Peek` from the primary UI (kept only as hidden `--6dof` / `--peek` CLI experiments while future low-power phone-camera `6DoF` waits in the backlog).
   - Fixed cold-ADB startup (`setup_adb_reverse()` enumeration wait + `protocol fault` recovery).
   - **Security & Robustness Fixes (`wifi_auth.py`, `driver_t8vr.cpp`, `media_player.py`, `VideoDecoder.kt`, `server.py`):** Added HMAC-SHA256 Wi-Fi Pair Code auth on both TCP ports (`9944`/`9945`) + brute-force lockout, non-blocking idle pose replacement + SteamVR `KEYBD` typing + SteamVR disconnect pose/button clear (`500 ms`), `winmm.dll` stereo movie audio + frame-accurate `+5s` forward seeking, and `VideoDecoder` overload keyframe resync.
+- **Spatial Glass UI & Ergonomics (Phase 1 P0, `Dec 11, 2026`):**
+  - Added visionOS-inspired `1280×720` (`~55°` FOV) stereo GL Glass **Control Center** (`MENU`), automatic phone-rendered **Disconnect Recovery Card**, peripheral top-rim alert banners, interruptible critically damped `UiSpring` motion, and subtle `UiSoundEngine` PCM cues ([SpatialUiTokens.kt](android-client/app/src/main/java/com/t8vr/client/SpatialUiTokens.kt), [SpatialSystemOverlay.kt](android-client/app/src/main/java/com/t8vr/client/SpatialSystemOverlay.kt)).
+  - Added non-split **Out-of-Headset Flat Setup Lobby** ([PhoneSetupSheet.kt](android-client/app/src/main/java/com/t8vr/client/PhoneSetupSheet.kt)) with USB/Wi-Fi setup, optics/comfort toggles, and a `3 s` JioDive insertion countdown (auto-skipped via `--ez auto_enter_vr true` from `launcher.py`).
+  - Added **Recline (Bed)** yaw+pitch recentering ([ImuTracker.kt](android-client/app/src/main/java/com/t8vr/client/ImuTracker.kt)), **Theater Black** lights-out void (`[B]` / `THEATER`), and **Movie Cursor Auto-Hide** (`2.0 s` normal / `1.0 s` Theater idle fade in [gaze_input.py](pc-host/gaze_input.py)).
 
 ---
 
@@ -67,7 +71,8 @@
    - Try hands-free URL/text entry using **`KEYBD`** in a live browser window, playback of a real video with a `.srt` file, and a `60-min` sustained run at `120 Hz` if using Smooth mode.
 
 ### Future Backlog (When Needed Later)
-- Lightweight low-FPS **on-phone camera `6DoF`** (minimal processing, no laptop webcam/markers).
+- **Spatial UI Wave 2+:** PC/Phone file & MediaStore gallery browser, App Library & `KEYBD` live search, and multi-window switching.
+- Lightweight low-FPS **on-phone camera `6DoF`** / hand gestures (minimal processing, no laptop webcam/markers).
 - External `5V` USB fan + graphite pad cooling mod for sustained `120 Hz`, per-eye measured lens distortion LUT mesh JSON, and multi-GPU / multi-phone profiles.
 
 *(Note: Hard physical limits such as the Galaxy A35 `2340×1080` pixel density / screen-door effect, fixed JioDive lens spacing, `60 Hz` full-persistence blur vs `120 Hz` heat, and outside-in webcam `~50–100+ ms` position latency are documented honestly in [KNOWN_LIMITS.md](KNOWN_LIMITS.md).)*
@@ -90,6 +95,7 @@
 | **`Space`** | Play / Pause media (and pauses desktop subtitle timer) |
 | **`,` / `.`** | Seek `-10s` / `+10s` in Media mode |
 | **`G`** | Toggle **Gaze Mouse Clicker** ON/OFF |
+| **`B`** | Toggle **Theater Black** lights-out void (`u_floor_brightness = 0.0`) ON/OFF |
 | **`S`** | Toggle **PC Pre-Encode Sharpen** (`0.0` ↔ `0.45`) *(intercepted before calibration, so use `Down Arrow` to decrease Zoom)* |
 | **`P`** | Toggle **PC Spectator Mirror** window (`WDA_EXCLUDEFROMCAPTURE` left-eye preview) |
 | **`L`** | Toggle **`.srt` Subtitles** ON/OFF |
@@ -129,9 +135,11 @@
 - **`USB` / `WIFI`:**
   - **Tap:** Switch between USB (`127.0.0.1`) and 5 GHz Wi-Fi (auto-scans UDP `9946`).
   - **Long-press:** Opens dialog to type your PC's Wi-Fi IP manually.
-- **`FIT`:** Opens/closes the calibration & tuning drawer at the top of the screen.
+- **`MENU`:** Opens/closes the world-anchored stereo Glass **Control Center** (`Controls` tab: `Recenter View`, `Recline (Bed)`, `Theater Black`, `Movie Cursor`, `Gaze Keyboard`, `60Hz/120Hz`; `Display` tab: `IPD`, `Zoom`, `CAS`, `Bright`; `Comfort` tab: `Thermal Gov`, `20m Break`, `Solid Glass`, `Reduce Motion`, `Color-Blind`, `Reset JioDive Fit`) — hover `850 ms` for dwell or tap to select (`VR MENU` button inside `KEYBD` also opens it).
+- **`SETUP`:** Opens the flat out-of-headset **Phone Setup Lobby** (`PhoneSetupSheet`).
+- **`FIT`:** Opens/closes the quick calibration & tuning drawer at the top of the screen.
 - **`KEYBD` / `KEYBD*`:** Opens/closes the world-locked stereoscopic QWERTY keyboard (automatically pauses Windows desktop gaze cursor while open).
-- **`CENTER`:** Recenters Yaw and 6DoF center.
+- **`CENTER`:** Recenters Yaw (and Pitch if `Recline (Bed)` is ON) plus 6DoF center.
 - **`HIDE` / `HUD`:** Collapses or shows the bottom bar (keeps `HIDE`/`HUD` button accessible).
 
 **Inside `FIT` Drawer:**

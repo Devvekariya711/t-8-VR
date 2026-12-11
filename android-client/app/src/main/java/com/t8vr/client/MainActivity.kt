@@ -57,6 +57,8 @@ class MainActivity : Activity() {
     private lateinit var btnRefresh: Button
     private lateinit var btnBright: Button
     private lateinit var btnCalib: Button
+    private lateinit var btnMenu: Button
+    private lateinit var btnSetup: Button
     private lateinit var btnKeybd: Button
     private lateinit var btnRecenter: Button
     private lateinit var btnHide: Button
@@ -64,6 +66,9 @@ class MainActivity : Activity() {
     private lateinit var btnGov: Button
     private lateinit var btnBreak: Button
     private lateinit var btnColorBlind: Button
+
+    private val soundEngine = UiSoundEngine()
+    private lateinit var setupSheet: PhoneSetupSheet
 
     private val thermalGovernor = ThermalGovernor()
     private var powerManager: PowerManager? = null
@@ -92,6 +97,8 @@ class MainActivity : Activity() {
     private val longRecenterRunnable = Runnable {
         if (!coolIdle && ::imuTracker.isInitialized) {
             longRecenterTriggered = true
+            if (::renderer.isInitialized) renderer.spatialOverlay.cancelPress()
+            soundEngine.play(UiSoundEngine.Cue.CLICK)
             imuTracker.recenterYaw()
             netClient.sendInputAction(Protocol.INPUT_ACTION_RECENTER)
             showCalibToast("Recentered (hold for KEYBD)")
@@ -100,6 +107,7 @@ class MainActivity : Activity() {
     private val longKeybdRunnable = Runnable {
         if (!coolIdle && ::renderer.isInitialized) {
             longKeybdTriggered = true
+            renderer.spatialOverlay.cancelPress()
             setKeyboardVisible(!renderer.keyboardOverlay.visible)
         }
     }
@@ -107,6 +115,7 @@ class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var hudVisible = true
     private var calibVisible = false
+    private var setupVisible = false
     private var dimIdx = 0  // 0=35%, 1=15%, 2=70%
     private var use60Hz = true
     private var wifiMode = false
@@ -114,6 +123,18 @@ class MainActivity : Activity() {
     private var wifiPin = ""
     private var casStrength = 0.55f
     private var cbMode = 0  // 0=OFF, 1=Protan, 2=Deutan, 3=Tritan
+    private var theaterMode = false
+    private var autoHideCursor = true
+    private var reclineMode = false
+    private var solidGlass = false
+    private var reduceMotion = false
+    private var uiSoundsEnabled = true
+    private var uiDwellMs = 850L
+    private var lastBatteryPct = 100
+    private var lastBatTempC = 32f
+    private var disconnectSinceMs = 0L
+    private var disconnectAlertDismissed = false
+    private var wasLinkUp = false
     private var initKbOpen = false
     private var thermalGovEnabled = true
     private var breakReminderEnabled = true
@@ -146,6 +167,9 @@ class MainActivity : Activity() {
         if (::renderer.isInitialized && initKbOpen != renderer.keyboardOverlay.visible) {
             setKeyboardVisible(initKbOpen)
         }
+        if (intent.getBooleanExtra("auto_enter_vr", false) || intent.hasExtra("use_60hz")) {
+            setSetupVisible(false)
+        }
         updateAccessibilityLabels()
     }
 
@@ -164,6 +188,7 @@ class MainActivity : Activity() {
         powerManager = getSystemService(POWER_SERVICE) as PowerManager
         val initPrefs = getSharedPreferences("t8vr_calib", MODE_PRIVATE)
         benchmarkMode = intent.getBooleanExtra("benchmark", false)
+        setupVisible = !benchmarkMode && !intent.getBooleanExtra("auto_enter_vr", false) && !intent.hasExtra("use_60hz")
         use60Hz = initPrefs.getBoolean("use_60hz", true)
         wifiMode = initPrefs.getBoolean("wifi_mode", false)
         wifiHost = initPrefs.getString("wifi_host", "") ?: ""
@@ -193,12 +218,37 @@ class MainActivity : Activity() {
                 videoConnected = vConn
                 uiHandler.post {
                     uiHandler.removeCallbacks(autoHideHudRunnable)
+                    val bothUp = pConn && vConn
+                    if (bothUp) {
+                        disconnectSinceMs = 0L
+                        disconnectAlertDismissed = false
+                        if (!wasLinkUp) {
+                            wasLinkUp = true
+                            soundEngine.play(UiSoundEngine.Cue.CONNECT)
+                            if (::renderer.isInitialized) {
+                                if (renderer.spatialOverlay.mode == SpatialSystemOverlay.OverlayMode.DISCONNECT) {
+                                    renderer.spatialOverlay.hide()
+                                }
+                                if (!setupVisible) {
+                                    renderer.spatialOverlay.showBanner(
+                                        if (wifiMode) "Connected · 5 GHz Wi-Fi" else "Connected · USB",
+                                        tone = 2,
+                                    )
+                                }
+                            }
+                        }
+                        netClient.sendInputAction(Protocol.INPUT_ACTION_THEATER_MODE, flags = if (theaterMode) 1 else 2)
+                        netClient.sendInputAction(Protocol.INPUT_ACTION_GAZE_AUTOHIDE, flags = if (autoHideCursor) 1 else 2)
+                    } else {
+                        wasLinkUp = false
+                    }
                     if (pConn && ::renderer.isInitialized && renderer.keyboardOverlay.visible) {
                         netClient.sendInputAction(Protocol.INPUT_ACTION_KB_ACTIVE, flags = 1)
                     }
-                    if (pConn && vConn && autoHideHud && hudVisible && !calibVisible) {
+                    if (bothUp && !setupVisible && autoHideHud && hudVisible && !calibVisible) {
                         uiHandler.postDelayed(autoHideHudRunnable, 5000L)
                     }
+                    syncSpatialUiSnapshot()
                 }
             },
             onVideoReconnect = { decoder?.resetWaitForKeyframe() },
@@ -241,8 +291,11 @@ class MainActivity : Activity() {
             renderer.physicalHeightPx = min(dm.widthPixels, dm.heightPixels)
         }
         renderer.onKeyboardOutcome = { outcome -> dispatchKeyboardOutcome(outcome) }
+        renderer.onSpatialAction = { act -> uiHandler.post { dispatchSpatialAction(act) } }
         loadSavedCalibration()
         applyIntentOverrides()
+        imuTracker.reclineEnabled = reclineMode
+        soundEngine.enabled = uiSoundsEnabled
 
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(3)
@@ -257,6 +310,9 @@ class MainActivity : Activity() {
                         longKeybdTriggered = false
                         uiHandler.removeCallbacks(longRecenterRunnable)
                         uiHandler.removeCallbacks(longKeybdRunnable)
+                        if (::renderer.isInitialized && renderer.spatialOverlay.isInteractive) {
+                            renderer.spatialOverlay.onPointerDown(SystemClock.uptimeMillis())
+                        }
                         uiHandler.postDelayed(longRecenterRunnable, 500L)
                         uiHandler.postDelayed(longKeybdRunnable, 1400L)
                     }
@@ -264,7 +320,9 @@ class MainActivity : Activity() {
                         uiHandler.removeCallbacks(longRecenterRunnable)
                         uiHandler.removeCallbacks(longKeybdRunnable)
                         if (!longRecenterTriggered && !longKeybdTriggered) {
-                            if (renderer.keyboardOverlay.visible) {
+                            if (renderer.spatialOverlay.isInteractive) {
+                                renderer.triggerSpatialHover(SystemClock.uptimeMillis())?.let { dispatchSpatialAction(it) }
+                            } else if (renderer.keyboardOverlay.visible) {
                                 renderer.triggerHoveredKey()
                             } else if (poseConnected && videoConnected) {
                                 netClient.sendInputAction(
@@ -274,16 +332,96 @@ class MainActivity : Activity() {
                             } else {
                                 imuTracker.recenterYaw()
                             }
+                        } else {
+                            renderer.spatialOverlay.cancelPress()
                         }
                     }
                     MotionEvent.ACTION_CANCEL -> {
                         uiHandler.removeCallbacks(longRecenterRunnable)
                         uiHandler.removeCallbacks(longKeybdRunnable)
+                        renderer.spatialOverlay.cancelPress()
                     }
                 }
                 true
             }
         }
+
+        setupSheet = PhoneSetupSheet(
+            this,
+            uiHandler,
+            object : PhoneSetupSheet.Callbacks {
+                override fun onSelectLink(wifi: Boolean) {
+                    soundEngine.play(UiSoundEngine.Cue.CLICK)
+                    setLinkMode(wifi)
+                }
+
+                override fun onScanWifi() {
+                    soundEngine.play(UiSoundEngine.Cue.CLICK)
+                    triggerWifiDiscovery(showPromptIfMissing = false)
+                }
+
+                override fun onApplyWifi(ip: String, pin: String) {
+                    soundEngine.play(UiSoundEngine.Cue.CLICK)
+                    if (pin.isNotEmpty()) wifiPin = pin
+                    if (ip.isNotEmpty()) {
+                        wifiMode = true
+                        wifiHost = ip
+                        if (::btnLink.isInitialized) btnLink.text = "WIFI"
+                        netClient.setTargetHost(ip, wifiPin)
+                    } else if (pin.isNotEmpty()) {
+                        netClient.setAuthPin(wifiPin)
+                    }
+                    saveCalibration()
+                    refreshCalibText()
+                    syncSetupSheet()
+                }
+
+                override fun onToggleRefresh() {
+                    soundEngine.play(UiSoundEngine.Cue.CLICK)
+                    toggleRefreshRate()
+                }
+
+                override fun onCycleCas() {
+                    soundEngine.play(UiSoundEngine.Cue.CLICK)
+                    cycleCasStrength()
+                }
+
+                override fun onCycleDim() {
+                    soundEngine.play(UiSoundEngine.Cue.CLICK)
+                    cycleBrightness()
+                }
+
+                override fun onToggleRecline() {
+                    soundEngine.play(UiSoundEngine.Cue.CLICK)
+                    reclineMode = !reclineMode
+                    imuTracker.reclineEnabled = reclineMode
+                    saveCalibration()
+                    syncSetupSheet()
+                    syncSpatialUiSnapshot()
+                }
+
+                override fun onToggleSolidGlass() {
+                    soundEngine.play(UiSoundEngine.Cue.CLICK)
+                    solidGlass = !solidGlass
+                    saveCalibration()
+                    syncSetupSheet()
+                    syncSpatialUiSnapshot()
+                }
+
+                override fun onToggleReduceMotion() {
+                    soundEngine.play(UiSoundEngine.Cue.CLICK)
+                    reduceMotion = !reduceMotion
+                    saveCalibration()
+                    syncSetupSheet()
+                    syncSpatialUiSnapshot()
+                }
+
+                override fun onEnterVrImmediate() {
+                    soundEngine.play(UiSoundEngine.Cue.OPEN)
+                    setSetupVisible(false)
+                }
+            },
+        )
 
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
@@ -291,7 +429,11 @@ class MainActivity : Activity() {
         root.addView(buildCalibDrawer())
         root.addView(buildToastBanner())
         root.addView(buildHudOverlay())
+        root.addView(setupSheet.rootView)
         setContentView(root)
+        setSetupVisible(setupVisible, immediate = true)
+        syncSpatialUiSnapshot()
+        syncSetupSheet()
         applyImmersiveInsets()
         refreshCalibText()
         if (initKbOpen) {
@@ -396,6 +538,15 @@ class MainActivity : Activity() {
         thermalGovernor.breakReminderEnabled = breakReminderEnabled
         autoHideHud = !benchmarkMode
         dimIdx = prefs.getInt("dim_idx", 0).coerceIn(0, 2)
+        theaterMode = prefs.getBoolean("theater_mode", false)
+        autoHideCursor = prefs.getBoolean("auto_hide_cursor", true)
+        reclineMode = prefs.getBoolean("recline_mode", false)
+        solidGlass = prefs.getBoolean("solid_glass", false)
+        reduceMotion = prefs.getBoolean("reduce_motion", false)
+        uiSoundsEnabled = prefs.getBoolean("ui_sounds", true)
+        uiDwellMs = prefs.getLong("ui_dwell_ms", 850L).coerceIn(450L, 1500L)
+        if (::imuTracker.isInitialized) imuTracker.reclineEnabled = reclineMode
+        soundEngine.enabled = uiSoundsEnabled
     }
 
     private fun saveCalibration() {
@@ -417,6 +568,13 @@ class MainActivity : Activity() {
             .putBoolean("thermal_gov_enabled", thermalGovEnabled)
             .putBoolean("break_reminder", breakReminderEnabled)
             .putInt("dim_idx", dimIdx)
+            .putBoolean("theater_mode", theaterMode)
+            .putBoolean("auto_hide_cursor", autoHideCursor)
+            .putBoolean("recline_mode", reclineMode)
+            .putBoolean("solid_glass", solidGlass)
+            .putBoolean("reduce_motion", reduceMotion)
+            .putBoolean("ui_sounds", uiSoundsEnabled)
+            .putLong("ui_dwell_ms", uiDwellMs)
             .apply()
     }
 
@@ -745,6 +903,8 @@ class MainActivity : Activity() {
         btnBright.visibility = vis
         btnLink.visibility = vis
         btnCalib.visibility = vis
+        btnMenu.visibility = vis
+        btnSetup.visibility = vis
         btnKeybd.visibility = vis
         btnRecenter.visibility = vis
         if (!hudVisible) {
@@ -777,28 +937,10 @@ class MainActivity : Activity() {
         container.addView(hudPanel)
 
         btnBright = makeToggleButton(dimLevelLabel(dimIdx)) {
-            dimIdx = (dimIdx + 1) % 3
-            applyEffectiveBrightness()
-            btnBright.text = dimLevelLabel(dimIdx)
-            saveCalibration()
-            updateAccessibilityLabels()
+            cycleBrightness()
         }
         btnLink = makeToggleButton(if (wifiMode) "WIFI" else "USB") {
-            wifiMode = !wifiMode
-            btnLink.text = if (wifiMode) "WIFI" else "USB"
-            saveCalibration()
-            if (wifiMode) {
-                if (wifiHost.isNotBlank()) {
-                    netClient.setTargetHost(wifiHost)
-                    showCalibToast("Wi-Fi: $wifiHost")
-                }
-                triggerWifiDiscovery(showPromptIfMissing = wifiHost.isBlank())
-            } else {
-                netClient.setTargetHost(Protocol.DEFAULT_HOST)
-                showCalibToast("USB Mode")
-            }
-            refreshCalibText()
-            updateAccessibilityLabels()
+            setLinkMode(!wifiMode)
         }.apply {
             setOnLongClickListener {
                 showManualIpDialog()
@@ -811,6 +953,14 @@ class MainActivity : Activity() {
             uiHandler.removeCallbacks(autoHideHudRunnable)
             refreshCalibText()
             updateAccessibilityLabels()
+        }
+        btnMenu = makeToggleButton("MENU") {
+            uiHandler.removeCallbacks(autoHideHudRunnable)
+            setSpatialMenuVisible(renderer.spatialOverlay.mode != SpatialSystemOverlay.OverlayMode.MENU)
+        }
+        btnSetup = makeToggleButton("SETUP") {
+            uiHandler.removeCallbacks(autoHideHudRunnable)
+            setSetupVisible(true)
         }
         btnKeybd = makeToggleButton("KEYBD") {
             uiHandler.removeCallbacks(autoHideHudRunnable)
@@ -825,7 +975,7 @@ class MainActivity : Activity() {
             setHudVisible(!hudVisible)
         }
 
-        listOf(btnBright, btnLink, btnCalib, btnKeybd, btnRecenter, btnHide).forEach { hudPanel.addView(it) }
+        listOf(btnBright, btnLink, btnMenu, btnSetup, btnCalib, btnKeybd, btnRecenter, btnHide).forEach { hudPanel.addView(it) }
 
         return FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -880,6 +1030,9 @@ class MainActivity : Activity() {
         if (visible) {
             calibVisible = false
             if (::calibDrawer.isInitialized) calibDrawer.visibility = View.GONE
+            if (renderer.spatialOverlay.isInteractive) {
+                renderer.spatialOverlay.hide(immediate = true)
+            }
             renderer.openKeyboard()
             netClient.sendInputAction(Protocol.INPUT_ACTION_KB_ACTIVE, flags = 1)
             showCalibToast("Gaze KEYBD ON (dwell 0.65s or tap button)")
@@ -893,6 +1046,292 @@ class MainActivity : Activity() {
             btnKeybd.setBackgroundColor(if (visible) 0xAA196E94.toInt() else 0x66224466)
         }
         updateAccessibilityLabels()
+    }
+
+    private fun setSpatialMenuVisible(visible: Boolean, tab: SpatialSystemOverlay.MenuTab = SpatialSystemOverlay.MenuTab.CONTROLS) {
+        if (!::renderer.isInitialized) return
+        if (visible) {
+            calibVisible = false
+            if (::calibDrawer.isInitialized) calibDrawer.visibility = View.GONE
+            if (renderer.keyboardOverlay.visible) {
+                setKeyboardVisible(false)
+            }
+            syncSpatialUiSnapshot()
+            renderer.anchorSpatialUi()
+            renderer.spatialOverlay.showMenu(tab, SystemClock.uptimeMillis())
+            soundEngine.play(UiSoundEngine.Cue.OPEN)
+        } else {
+            renderer.spatialOverlay.hide()
+            soundEngine.play(UiSoundEngine.Cue.CLOSE)
+        }
+        if (::btnMenu.isInitialized) {
+            btnMenu.setBackgroundColor(if (visible) 0xAA196E94.toInt() else 0x66224466)
+        }
+        updateAccessibilityLabels()
+    }
+
+    private fun setSetupVisible(visible: Boolean, immediate: Boolean = false) {
+        setupVisible = visible
+        if (!::setupSheet.isInitialized) return
+        if (!visible) setupSheet.cancelCountdown()
+        if (visible && ::renderer.isInitialized && renderer.spatialOverlay.isInteractive) {
+            renderer.spatialOverlay.hide(immediate = true)
+        }
+        syncSetupSheet()
+        if (immediate || reduceMotion) {
+            setupSheet.rootView.alpha = 1f
+            setupSheet.rootView.visibility = if (visible) View.VISIBLE else View.GONE
+        } else if (visible) {
+            setupSheet.rootView.alpha = 0f
+            setupSheet.rootView.visibility = View.VISIBLE
+            setupSheet.rootView.animate().alpha(1f).setDuration(220L).start()
+        } else {
+            setupSheet.rootView.animate().alpha(0f).setDuration(200L).withEndAction {
+                if (!setupVisible) setupSheet.rootView.visibility = View.GONE
+            }.start()
+        }
+    }
+
+    private fun setLinkMode(wifi: Boolean) {
+        wifiMode = wifi
+        if (::btnLink.isInitialized) btnLink.text = if (wifiMode) "WIFI" else "USB"
+        saveCalibration()
+        if (wifiMode) {
+            if (wifiHost.isNotBlank()) {
+                netClient.setTargetHost(wifiHost)
+                showCalibToast("Wi-Fi: $wifiHost")
+            }
+            triggerWifiDiscovery(showPromptIfMissing = wifiHost.isBlank() && !setupVisible && (!::renderer.isInitialized || !renderer.spatialOverlay.isInteractive))
+        } else {
+            netClient.setTargetHost(Protocol.DEFAULT_HOST)
+            showCalibToast("USB Mode")
+        }
+        refreshCalibText()
+        syncSetupSheet()
+        syncSpatialUiSnapshot()
+        updateAccessibilityLabels()
+    }
+
+    private fun toggleRefreshRate() {
+        use60Hz = !use60Hz
+        applyEffectiveRefreshRate()
+        if (::btnRefresh.isInitialized) btnRefresh.text = if (use60Hz) "60Hz COOL" else "120Hz SMOOTH"
+        saveCalibration()
+        syncSetupSheet()
+        syncSpatialUiSnapshot()
+        updateAccessibilityLabels()
+        showCalibToast(if (govForce60Hz && !use60Hz) "Thermal Gov holding 60Hz" else if (use60Hz) "60Hz Cool Mode" else "120Hz Smooth Mode")
+    }
+
+    private fun cycleCasStrength() {
+        casStrength = nextCasStrength(casStrength)
+        renderer.casStrength = casStrength
+        if (::btnCas.isInitialized) btnCas.text = casLabel(casStrength)
+        saveCalibration()
+        syncSetupSheet()
+        syncSpatialUiSnapshot()
+        updateAccessibilityLabels()
+    }
+
+    private fun cycleBrightness() {
+        dimIdx = (dimIdx + 1) % 3
+        applyEffectiveBrightness()
+        if (::btnBright.isInitialized) btnBright.text = dimLevelLabel(dimIdx)
+        saveCalibration()
+        syncSetupSheet()
+        syncSpatialUiSnapshot()
+        updateAccessibilityLabels()
+    }
+
+    private fun syncSetupSheet() {
+        if (!::setupSheet.isInitialized) return
+        setupSheet.syncState(
+            wifiMode = wifiMode,
+            wifiHost = wifiHost,
+            wifiPin = wifiPin,
+            use60Hz = use60Hz,
+            casStrength = casStrength,
+            dimIdx = dimIdx,
+            recline = reclineMode,
+            solidGlass = solidGlass,
+            reduceMotion = reduceMotion,
+            linkOk = poseConnected && videoConnected,
+            tempC = lastBatTempC,
+        )
+    }
+
+    private fun syncSpatialUiSnapshot() {
+        if (!::renderer.isInitialized) return
+        val linkText = when {
+            poseConnected && videoConnected -> if (wifiMode) "5 GHz Wi-Fi Active" else "USB Stream Active"
+            netClient.authNeeded -> "Wi-Fi Pair Code Needed"
+            wifiMode -> "Wi-Fi Reconnecting..."
+            else -> "Waiting for USB PC"
+        }
+        renderer.spatialOverlay.updateSnapshot(
+            SpatialSystemOverlay.HostSnapshot(
+                batteryPct = lastBatteryPct,
+                batTempC = lastBatTempC,
+                linkOk = poseConnected && videoConnected,
+                linkText = linkText,
+                linkHint = netClient.statusHint,
+                echoMs = renderer.echoLatencyMs,
+                wifiMode = wifiMode,
+                use60Hz = use60Hz,
+                casStrength = casStrength,
+                dimIdx = dimIdx,
+                ipdMm = renderer.screenIpdMm,
+                zoom = renderer.zoom,
+                cbMode = cbMode,
+                govEnabled = thermalGovEnabled,
+                breakEnabled = breakReminderEnabled,
+                theaterMode = theaterMode,
+                autoHideCursor = autoHideCursor,
+                reclineMode = reclineMode,
+                solidGlass = solidGlass,
+                reduceMotion = reduceMotion,
+                soundsEnabled = uiSoundsEnabled,
+                dwellMs = uiDwellMs,
+            ),
+        )
+    }
+
+    private fun dispatchSpatialAction(act: SpatialSystemOverlay.Action) {
+        soundEngine.play(UiSoundEngine.Cue.CLICK)
+        when (act) {
+            SpatialSystemOverlay.Action.Close -> setSpatialMenuVisible(false)
+            SpatialSystemOverlay.Action.DismissDisconnect -> {
+                disconnectAlertDismissed = true
+                renderer.spatialOverlay.hide()
+                soundEngine.play(UiSoundEngine.Cue.CLOSE)
+            }
+            SpatialSystemOverlay.Action.RetryConnect -> {
+                disconnectAlertDismissed = false
+                disconnectSinceMs = SystemClock.uptimeMillis()
+                netClient.reconnectNow()
+                renderer.spatialOverlay.showBanner("Retrying connection...", tone = 1)
+            }
+            SpatialSystemOverlay.Action.ToggleLink -> {
+                disconnectAlertDismissed = false
+                setLinkMode(!wifiMode)
+            }
+            SpatialSystemOverlay.Action.OpenPhoneSetup -> setSetupVisible(true)
+            SpatialSystemOverlay.Action.RecenterYaw -> {
+                imuTracker.recenterYaw()
+                netClient.sendInputAction(Protocol.INPUT_ACTION_RECENTER)
+                renderer.spatialOverlay.showBanner(if (reclineMode) "Recline View Centered" else "View Centered", tone = 1)
+            }
+            SpatialSystemOverlay.Action.ToggleRecline -> {
+                reclineMode = !reclineMode
+                imuTracker.reclineEnabled = reclineMode
+                saveCalibration()
+                syncSpatialUiSnapshot()
+                syncSetupSheet()
+                if (reclineMode) {
+                    imuTracker.recenterView(includePitch = true)
+                    netClient.sendInputAction(Protocol.INPUT_ACTION_RECENTER)
+                }
+            }
+            SpatialSystemOverlay.Action.OpenKeyboard -> setKeyboardVisible(true)
+            SpatialSystemOverlay.Action.ToggleTheater -> {
+                theaterMode = !theaterMode
+                saveCalibration()
+                syncSpatialUiSnapshot()
+                netClient.sendInputAction(Protocol.INPUT_ACTION_THEATER_MODE, flags = if (theaterMode) 1 else 2)
+                renderer.spatialOverlay.showBanner(if (theaterMode) "Theater Black Void ON" else "Dim Room Grid", tone = 1)
+            }
+            SpatialSystemOverlay.Action.ToggleAutoHide -> {
+                autoHideCursor = !autoHideCursor
+                saveCalibration()
+                syncSpatialUiSnapshot()
+                netClient.sendInputAction(Protocol.INPUT_ACTION_GAZE_AUTOHIDE, flags = if (autoHideCursor) 1 else 2)
+            }
+            SpatialSystemOverlay.Action.ToggleRefresh -> toggleRefreshRate()
+            SpatialSystemOverlay.Action.CycleDim -> cycleBrightness()
+            is SpatialSystemOverlay.Action.AdjustIpd -> {
+                if (act.delta != 0f) adjustIpd(act.delta)
+                syncSpatialUiSnapshot()
+            }
+            is SpatialSystemOverlay.Action.AdjustZoom -> {
+                if (act.delta != 0f) adjustZoom(act.delta)
+                syncSpatialUiSnapshot()
+            }
+            SpatialSystemOverlay.Action.CycleCas -> cycleCasStrength()
+            SpatialSystemOverlay.Action.CycleColorBlind -> {
+                cbMode = (cbMode + 1) % 4
+                renderer.colorBlindMode = cbMode
+                if (::btnColorBlind.isInitialized) btnColorBlind.text = cbLabel(cbMode)
+                saveCalibration()
+                syncSpatialUiSnapshot()
+            }
+            SpatialSystemOverlay.Action.ToggleGov -> {
+                thermalGovEnabled = !thermalGovEnabled
+                thermalGovernor.enabled = thermalGovEnabled
+                if (!thermalGovEnabled) {
+                    thermalGovernor.reset()
+                    govStage = ThermalGovernor.STAGE_COOL
+                    govForce60Hz = false
+                    govMinPanel = 0.15f
+                    renderer.softDim = 1.0f
+                    applyEffectiveRefreshRate()
+                    applyEffectiveBrightness()
+                    applyRenderScale(1.0f)
+                }
+                if (::btnGov.isInitialized) btnGov.text = if (thermalGovEnabled) "GOV:AUTO" else "GOV:OFF"
+                saveCalibration()
+                syncSpatialUiSnapshot()
+            }
+            SpatialSystemOverlay.Action.ToggleBreak -> {
+                breakReminderEnabled = !breakReminderEnabled
+                thermalGovernor.breakReminderEnabled = breakReminderEnabled
+                if (::btnBreak.isInitialized) btnBreak.text = if (breakReminderEnabled) "BRK:20M" else "BRK:OFF"
+                saveCalibration()
+                syncSpatialUiSnapshot()
+            }
+            SpatialSystemOverlay.Action.ToggleSolidGlass -> {
+                solidGlass = !solidGlass
+                saveCalibration()
+                syncSpatialUiSnapshot()
+                syncSetupSheet()
+            }
+            SpatialSystemOverlay.Action.ToggleReduceMotion -> {
+                reduceMotion = !reduceMotion
+                saveCalibration()
+                syncSpatialUiSnapshot()
+                syncSetupSheet()
+            }
+            SpatialSystemOverlay.Action.ToggleSounds -> {
+                uiSoundsEnabled = !uiSoundsEnabled
+                soundEngine.enabled = uiSoundsEnabled
+                saveCalibration()
+                syncSpatialUiSnapshot()
+            }
+            SpatialSystemOverlay.Action.ToggleDwellSpeed -> {
+                uiDwellMs = if (uiDwellMs < 750L) 950L else 650L
+                saveCalibration()
+                syncSpatialUiSnapshot()
+            }
+            SpatialSystemOverlay.Action.ResetCalibration -> {
+                renderer.screenIpdMm = 71.5f
+                renderer.zoom = 0.87f
+                renderer.k1 = 0.55f
+                renderer.k2 = -0.04f
+                renderer.caOffset = 0.012f
+                casStrength = 0.55f
+                cbMode = 0
+                use60Hz = true
+                reclineMode = false
+                imuTracker.reclineEnabled = false
+                renderer.casStrength = casStrength
+                renderer.colorBlindMode = 0
+                saveCalibration()
+                applyEffectiveRefreshRate()
+                refreshCalibText()
+                syncSpatialUiSnapshot()
+                syncSetupSheet()
+                renderer.spatialOverlay.showBanner("Restored JioDive Defaults", tone = 2)
+            }
+        }
     }
 
     private fun dispatchKeyboardOutcome(outcome: VrKeyboardOverlay.KeyOutcome) {
@@ -912,6 +1351,9 @@ class MainActivity : Activity() {
                 netClient.sendInputAction(Protocol.INPUT_ACTION_DICTATE)
                 uiHandler.post { showCalibToast("Windows Dictation (Win+H)") }
             }
+            VrKeyboardOverlay.KeyOutcome.OpenMenu -> {
+                uiHandler.post { setSpatialMenuVisible(true) }
+            }
             VrKeyboardOverlay.KeyOutcome.Close -> {
                 uiHandler.post { setKeyboardVisible(false) }
             }
@@ -926,6 +1368,8 @@ class MainActivity : Activity() {
         btnBright.contentDescription = "Display brightness ${dimLevelLabel(dimIdx).removePrefix("DIM:")}. Tap to cycle 15, 35, or 70 percent."
         btnLink.contentDescription = if (wifiMode) "Connection Wi-Fi. Tap to switch to USB, long press for manual IP." else "Connection USB. Tap to switch to Wi-Fi, long press for manual IP."
         btnCalib.contentDescription = if (calibVisible) "Close optical fit and settings drawer." else "Open optical fit and settings drawer."
+        btnMenu.contentDescription = "Open in-VR spatial Control Center and Settings."
+        btnSetup.contentDescription = "Open flat phone setup screen."
         btnKeybd.contentDescription = if (kbOn) "In-VR gaze keyboard open. Tap to close." else "In-VR gaze keyboard closed. Tap to open."
         btnRecenter.contentDescription = "Recenter head orientation yaw."
         btnHide.contentDescription = if (hudVisible) "Hide bottom HUD bar." else "Show bottom HUD bar."
@@ -1115,9 +1559,37 @@ class MainActivity : Activity() {
         val battIntent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val tempTenths = battIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
         val tempC = tempTenths / 10f
+        val lvl = battIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scl = battIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        if (lvl >= 0 && scl > 0) {
+            lastBatteryPct = (lvl * 100 / scl).coerceIn(0, 100)
+        }
+        lastBatTempC = tempC
+
         if ((hudTickCount % 4) == 0) {
             evaluateThermalGovernor(tempC)
         }
+
+        val nowMs = SystemClock.uptimeMillis()
+        if (!setupVisible && (!poseConnected || !videoConnected)) {
+            if (disconnectSinceMs == 0L) disconnectSinceMs = nowMs
+            val waitElapsed = nowMs - disconnectSinceMs
+            val immediateAuthAlert = netClient.authNeeded && waitElapsed >= 600L
+            if (!disconnectAlertDismissed &&
+                !renderer.keyboardOverlay.visible &&
+                (immediateAuthAlert || waitElapsed >= 2200L) &&
+                renderer.spatialOverlay.mode == SpatialSystemOverlay.OverlayMode.HIDDEN
+            ) {
+                renderer.anchorSpatialUi()
+                renderer.spatialOverlay.showDisconnect(nowMs)
+                soundEngine.play(UiSoundEngine.Cue.ALERT)
+            }
+        } else {
+            disconnectSinceMs = 0L
+        }
+
+        syncSpatialUiSnapshot()
+        if (setupVisible) syncSetupSheet()
         val dec = decoder
         val modeTag = if (wifiMode) "WIFI" else "USB"
         val linkStr = if (poseConnected && videoConnected) {
@@ -1198,11 +1670,14 @@ class MainActivity : Activity() {
         if (coolIdle || calibVisible) return super.dispatchKeyEvent(event)
         val code = event.keyCode
         val kbOpen = ::renderer.isInitialized && renderer.keyboardOverlay.visible
+        val menuOpen = ::renderer.isInitialized && renderer.spatialOverlay.isInteractive
         if (event.action == KeyEvent.ACTION_DOWN) {
             when (code) {
                 KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
                     if (event.repeatCount == 0) {
-                        if (kbOpen) {
+                        if (menuOpen) {
+                            renderer.triggerSpatialHover(SystemClock.uptimeMillis())?.let { dispatchSpatialAction(it) }
+                        } else if (kbOpen) {
                             renderer.triggerHoveredKey()
                         } else {
                             netClient.sendInputAction(
@@ -1215,7 +1690,9 @@ class MainActivity : Activity() {
                 }
                 KeyEvent.KEYCODE_BUTTON_B -> {
                     if (event.repeatCount == 0) {
-                        if (kbOpen) {
+                        if (menuOpen) {
+                            setSpatialMenuVisible(false)
+                        } else if (kbOpen) {
                             netClient.sendInputAction(Protocol.INPUT_ACTION_KEY_VK, flags = VrKeyboardOverlay.VK_BACK)
                         } else {
                             netClient.sendInputAction(Protocol.INPUT_ACTION_RIGHT_CLICK, flags = Protocol.INPUT_BTN_GRIP)
@@ -1259,6 +1736,7 @@ class MainActivity : Activity() {
                 }
                 KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_MENU -> {
                     if (event.repeatCount == 0) {
+                        setSpatialMenuVisible(renderer.spatialOverlay.mode != SpatialSystemOverlay.OverlayMode.MENU)
                         netClient.sendInputAction(Protocol.INPUT_ACTION_MENU, arg0 = 1f, flags = Protocol.INPUT_BTN_SYSTEM)
                     }
                     return true

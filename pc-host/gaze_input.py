@@ -8,7 +8,7 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Callable, Protocol
 
 from protocol import quat_to_rot_mat3
 
@@ -219,15 +219,66 @@ class Win32SendInputBackend:
 class GazeMouseController:
     """Stabilized gaze cursor + hands-free JioDive clicker that yields whenever physical mouse moves."""
 
-    def __init__(self, backend: InputBackend | None = None, enabled: bool = True) -> None:
+    def __init__(
+        self,
+        backend: InputBackend | None = None,
+        enabled: bool = True,
+        auto_hide_enabled: bool = True,
+        idle_hide_sec: float = 2.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         self.enabled = enabled
+        self.auto_hide_enabled = auto_hide_enabled
+        self.idle_hide_sec = max(0.3, float(idle_hide_sec))
+        self.theater_mode = False
         self.backend = backend or Win32SendInputBackend()
+        self._clock = clock or time.perf_counter
         self.last_hit = GazeHit(hit=False, u=0.5, v=0.5)
+        self.cursor_alpha = 1.0 if enabled else 0.0
         self._smooth_u = 0.5
         self._smooth_v = 0.5
         self._has_smooth = False
+        self._still_anchor_u = 0.5
+        self._still_anchor_v = 0.5
+        self._still_since_t = self._clock()
+        self._last_alpha_t = self._still_since_t
         self._last_set_pos: tuple[int, int] | None = None
         self._physical_override_until = 0.0
+
+    def wake(self) -> None:
+        """Immediately wake the reticle (e.g. on tap, scroll, or mode switch)."""
+        now = self._clock()
+        self._still_since_t = now
+        self._last_alpha_t = now
+        if self.enabled:
+            self.cursor_alpha = 1.0
+
+    def _step_auto_hide(self, now: float, raw_u: float, raw_v: float) -> None:
+        dt = max(0.0, min(0.25, now - self._last_alpha_t))
+        self._last_alpha_t = now
+        if not self.enabled:
+            self.cursor_alpha = 0.0
+            return
+        if not self.auto_hide_enabled:
+            self.cursor_alpha = 1.0
+            self._still_anchor_u, self._still_anchor_v = raw_u, raw_v
+            self._still_since_t = now
+            return
+
+        if math.hypot(raw_u - self._still_anchor_u, raw_v - self._still_anchor_v) >= 0.012:
+            self._still_anchor_u, self._still_anchor_v = raw_u, raw_v
+            self._still_since_t = now
+            target = 1.0
+        else:
+            eff_idle = min(1.0, self.idle_hide_sec) if self.theater_mode else self.idle_hide_sec
+            target = 0.0 if (now - self._still_since_t) >= eff_idle else 1.0
+
+        rate = 7.0 if target > self.cursor_alpha else 3.0
+        step = max(0.05, dt * rate)
+        if target > self.cursor_alpha:
+            self.cursor_alpha = min(1.0, self.cursor_alpha + step)
+        elif target < self.cursor_alpha:
+            self.cursor_alpha = max(0.0, self.cursor_alpha - step)
 
     def update_gaze(
         self,
@@ -239,12 +290,17 @@ class GazeMouseController:
         follow_cursor: bool = True,
     ) -> GazeHit:
         gaze = compute_curved_panel_gaze(quat, arc_deg, distance_m, aspect, stereo_mode)
+        now = self._clock()
         if not gaze.hit:
             self.last_hit = gaze
+            self._step_auto_hide(now, self._still_anchor_u, self._still_anchor_v)
             return gaze
 
         if not self._has_smooth:
             self._smooth_u, self._smooth_v = gaze.u, gaze.v
+            self._still_anchor_u, self._still_anchor_v = gaze.u, gaze.v
+            self._still_since_t = now
+            self._last_alpha_t = now
             self._has_smooth = True
         else:
             # Tiny deadzone suppresses micro-head tremor on small UI targets
@@ -255,11 +311,11 @@ class GazeMouseController:
                 self._smooth_u += du * alpha
                 self._smooth_v += dv * alpha
 
+        self._step_auto_hide(now, gaze.u, gaze.v)
         smoothed = GazeHit(hit=True, u=self._smooth_u, v=self._smooth_v)
         self.last_hit = smoothed
 
-        if self.enabled and follow_cursor:
-            now = time.perf_counter()
+        if self.enabled and follow_cursor and self.cursor_alpha > 0.05:
             cur = self.backend.get_cursor_pos()
             if self._last_set_pos is not None:
                 if abs(cur[0] - self._last_set_pos[0]) > 14 or abs(cur[1] - self._last_set_pos[1]) > 14:
@@ -281,6 +337,7 @@ class GazeMouseController:
     def perform_click(self, button: str = "left") -> bool:
         if not self.enabled or not self.last_hit.hit:
             return False
+        self.wake()
         px, py = self._target_pixel()
         self._last_set_pos = (px, py)
         self._physical_override_until = 0.0
@@ -294,6 +351,7 @@ class GazeMouseController:
 
     def perform_scroll(self, delta_ticks: float) -> None:
         if self.enabled:
+            self.wake()
             self.backend.scroll(delta_ticks)
 
     def tap_media_play_pause(self) -> None:
