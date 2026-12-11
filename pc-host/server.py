@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import queue
+import shutil
 import socket
 import struct
 import subprocess
@@ -221,13 +222,18 @@ class RenderSlot:
     render_ms: float = 0.0
 
 
+_ADB_SERVER_PORT = 5037
+_ADB_START_TIMEOUT_S = 15.0
+_ADB_CMD_TIMEOUT_S = 8.0
+
+
 def find_adb() -> str | None:
     local_app = os.environ.get("LOCALAPPDATA", "")
     if local_app:
         candidate = Path(local_app) / "Android" / "Sdk" / "platform-tools" / "adb.exe"
         if candidate.is_file():
             return str(candidate)
-    return None
+    return shutil.which("adb")
 
 
 def _bind_tcp_listener(bind_host: str, port: int) -> socket.socket:
@@ -249,21 +255,72 @@ def _bind_tcp_listener(bind_host: str, port: int) -> socket.socket:
     return srv
 
 
+def _is_adb_daemon_listening(port: int = _ADB_SERVER_PORT) -> bool:
+    """Return True when the local ADB daemon socket (`127.0.0.1:5037`) accepts connections."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+            return True
+    except OSError:
+        return False
+
+
+def _adb_has_transport_fault(text: str) -> bool:
+    low = text.lower()
+    return any(
+        needle in low
+        for needle in ("protocol fault", "failed to read response", "cannot connect to daemon", "connection reset")
+    )
+
+
+def _adb_reset_daemon(adb: str, no_win: int) -> bool:
+    """Kill a wedged ADB server on `tcp:5037` and wait for a clean daemon start."""
+    try:
+        subprocess.run(
+            [adb, "kill-server"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            creationflags=no_win,
+        )
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            [adb, "start-server"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_ADB_START_TIMEOUT_S,
+            creationflags=no_win,
+        )
+        combined = f"{res.stdout}\n{res.stderr}"
+        return res.returncode == 0 and not _adb_has_transport_fault(combined)
+    except Exception:
+        return False
+
+
 def _adb_reverse_missing(adb: str, pose_port: int, video_port: int, no_win: int) -> bool:
-    """Return True when an online USB device lacks `pose_port` or `video_port` reverse forwarding."""
+    """Return True when `adb reverse` tunnels need to be restored or the ADB daemon died."""
+    # Never trigger an implicit cold `adb start-server` inside a short poll; let setup_adb_reverse() start it cleanly.
+    if not _is_adb_daemon_listening():
+        return True
     try:
         res = subprocess.run(
             [adb, "reverse", "--list"],
             capture_output=True,
             text=True,
-            timeout=2.5,
+            timeout=6.0,
             creationflags=no_win,
         )
         if res.returncode != 0:
-            return False
+            err = (res.stderr or "").lower()
+            if any(tok in err for tok in ("no devices", "offline", "unauthorized")):
+                return False
+            return True
         return (f"tcp:{pose_port}" not in res.stdout) or (f"tcp:{video_port}" not in res.stdout)
     except Exception:
-        return False
+        return True
 
 
 def setup_adb_reverse(pose_port: int = POSE_PORT, video_port: int = VIDEO_PORT) -> bool:
@@ -273,21 +330,54 @@ def setup_adb_reverse(pose_port: int = POSE_PORT, video_port: int = VIDEO_PORT) 
         return False
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        subprocess.run(
-            [adb, "start-server"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-            creationflags=no_win,
-        )
-        devs = subprocess.run(
-            [adb, "devices"],
-            capture_output=True,
-            text=True,
-            timeout=4,
-            creationflags=no_win,
-        )
+        try:
+            st = subprocess.run(
+                [adb, "start-server"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=_ADB_START_TIMEOUT_S,
+                creationflags=no_win,
+            )
+            need_reset = st.returncode != 0 or _adb_has_transport_fault(f"{st.stdout}\n{st.stderr}")
+        except subprocess.TimeoutExpired:
+            need_reset = True
+
+        if need_reset and not _adb_reset_daemon(adb, no_win):
+            print(
+                "[adb] ERROR: USB ADB daemon failed to start! "
+                "Replug the phone USB cable — phone will show WAIT screen until USB recovers."
+            )
+            return False
+
+        try:
+            devs = subprocess.run(
+                [adb, "devices"],
+                capture_output=True,
+                text=True,
+                timeout=_ADB_CMD_TIMEOUT_S,
+                creationflags=no_win,
+            )
+            dev_bad = devs.returncode != 0 or _adb_has_transport_fault(f"{devs.stdout}\n{devs.stderr}")
+        except subprocess.TimeoutExpired:
+            dev_bad = True
+            devs = None  # type: ignore[assignment]
+
+        if dev_bad:
+            if not _adb_reset_daemon(adb, no_win):
+                print(
+                    "[adb] ERROR: USB ADB transport hung/timed out! "
+                    "Replug the phone USB cable — phone will show black screen until USB recovers."
+                )
+                return False
+            devs = subprocess.run(
+                [adb, "devices"],
+                capture_output=True,
+                text=True,
+                timeout=_ADB_CMD_TIMEOUT_S,
+                creationflags=no_win,
+            )
+
         online = [ln.strip() for ln in devs.stdout.splitlines() if "\tdevice" in ln]
         if not online:
             print(
@@ -302,7 +392,7 @@ def setup_adb_reverse(pose_port: int = POSE_PORT, video_port: int = VIDEO_PORT) 
                 [adb, "reverse", f"tcp:{port}", f"tcp:{port}"],
                 capture_output=True,
                 text=True,
-                timeout=4,
+                timeout=_ADB_CMD_TIMEOUT_S,
                 creationflags=no_win,
             )
             if res.returncode == 0:
@@ -541,6 +631,7 @@ def _video_accept_loop(
     adb = find_adb() if not is_wifi else None
     no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     last_adb_check = time.monotonic()
+    adb_poll_interval = 2.5
     while not stop_ev.is_set():
         try:
             conn, addr = srv.accept()
@@ -549,11 +640,14 @@ def _video_accept_loop(
                 with client_lock:
                     disconnected = client_holder["sock"] is None
                 now = time.monotonic()
-                if disconnected and (now - last_adb_check) >= 1.5:
-                    last_adb_check = now
+                if disconnected and (now - last_adb_check) >= adb_poll_interval:
                     if _adb_reverse_missing(adb, POSE_PORT, VIDEO_PORT, no_win):
                         print("[adb] USB transport reset detected; restoring adb reverse tunnels...")
-                        setup_adb_reverse(POSE_PORT, VIDEO_PORT)
+                        ok = setup_adb_reverse(POSE_PORT, VIDEO_PORT)
+                        adb_poll_interval = 2.5 if ok else 6.0
+                    else:
+                        adb_poll_interval = 2.5
+                    last_adb_check = time.monotonic()
             continue
         except OSError:
             break

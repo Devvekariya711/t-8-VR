@@ -274,16 +274,16 @@ class LauncherApp:
                 self.log_q.put("DETAIL:adb.exe not found; open t8-VR on your phone manually.")
                 return
             try:
-                devs = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=4, creationflags=NO_WINDOW)
+                devs = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=12, creationflags=NO_WINDOW)
                 if "\tdevice" not in devs.stdout:
                     self.log_q.put("DETAIL:No USB phone detected (open t8-VR on phone or check USB cable).")
                     return
                 use_60 = "true" if self.profile_var.get() == "cool60" else "false"
-                subprocess.run([adb, "shell", "input", "keyevent", "KEYCODE_WAKEUP"], capture_output=True, timeout=3, creationflags=NO_WINDOW)
+                subprocess.run([adb, "shell", "input", "keyevent", "KEYCODE_WAKEUP"], capture_output=True, timeout=5, creationflags=NO_WINDOW)
                 subprocess.run(
                     [adb, "shell", "am", "start", "-n", "com.t8vr.client/.MainActivity", "--ez", "use_60hz", use_60],
                     capture_output=True,
-                    timeout=5,
+                    timeout=8,
                     creationflags=NO_WINDOW,
                 )
                 self.log_q.put("DETAIL:Phone app launched cleanly.")
