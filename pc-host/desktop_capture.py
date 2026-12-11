@@ -16,6 +16,8 @@ from typing import Any
 
 import numpy as np
 
+from proc_tree import NO_WINDOW, assign_kill_on_close_job, terminate_process_tree
+
 # Shared-memory 32-byte header: seq(Q), active_slot(I), width(I), height(I), backend_code(I), flags(I), pad(I)
 HEADER_STRUCT = struct.Struct("<QIIIIII")
 HEADER_BYTES = HEADER_STRUCT.size
@@ -399,6 +401,7 @@ class DesktopCapturer:
         self._slot_cap = self.max_width * self._max_h * 4
         self._shm: shm_mod.SharedMemory | None = None
         self._proc: subprocess.Popen[bytes] | None = None
+        self._job_handle: int | None = None
         self._last_seq = 0
         self._cached_w = 1280
         self._cached_h = 720
@@ -434,7 +437,8 @@ class DesktopCapturer:
         if self.window_title:
             cmd.extend(["--window", self.window_title])
 
-        self._proc = subprocess.Popen(cmd, env=child_env)
+        self._proc = subprocess.Popen(cmd, env=child_env, creationflags=NO_WINDOW)
+        self._job_handle = assign_kill_on_close_job(self._proc)
 
     def get_latest_frame(self) -> tuple[int, int, int, bytes]:
         """Return `(seq, width, height, bgra_bytes)` for the latest desktop frame."""
@@ -473,16 +477,10 @@ class DesktopCapturer:
         return (self._last_seq, self._cached_w, self._cached_h, self._cached_bytes)
 
     def stop(self) -> None:
-        if self._proc is not None:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=1.5)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
+        if self._proc is not None or self._job_handle is not None:
+            terminate_process_tree(self._proc, self._job_handle, timeout_sec=1.0)
             self._proc = None
+            self._job_handle = None
         if self._shm is not None:
             try:
                 self._shm.close()

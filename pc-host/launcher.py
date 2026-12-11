@@ -19,6 +19,7 @@ VENV_PYTHON = ROOT_DIR / ".venv" / "Scripts" / "python.exe"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 sys.path.insert(0, str(PC_HOST_DIR))
+from proc_tree import NO_WINDOW, assign_kill_on_close_job, terminate_process_tree  # noqa: E402
 from server import find_adb  # noqa: E402
 from steamvr_bridge import find_steamvr_runtime, register_steamvr_driver  # noqa: E402
 from wifi_auth import load_or_create_pair_code  # noqa: E402
@@ -34,6 +35,8 @@ class LauncherApp:
         self.root.configure(bg="#0E141C")
 
         self.proc: subprocess.Popen[str] | None = None
+        self._proc_job: int | None = None
+        self._restart_after_id: str | None = None
         self.log_q: queue.Queue[str] = queue.Queue()
 
         self.link_var = tk.StringVar(value="usb")
@@ -184,7 +187,7 @@ class LauncherApp:
                 of,
                 text=text,
                 variable=var,
-                command=self.restart_stream,
+                command=self._on_live_option_toggle,
                 bg=bg,
                 fg=fg,
                 selectcolor="#1C2938",
@@ -231,6 +234,30 @@ class LauncherApp:
             font=("Segoe UI", 9, "bold"),
             cursor="hand2",
         )
+
+    def _build_live_option_commands(self) -> list[str]:
+        return [
+            f"GAZE {1 if self.gaze_var.get() else 0}",
+            f"SHARPEN {0.45 if self.sharpen_var.get() else 0.0:.2f}",
+            f"MIRROR {1 if self.mirror_var.get() else 0}",
+        ]
+
+    def _send_live_commands(self, commands: list[str]) -> bool:
+        if self.proc is None or self.proc.poll() is not None or self.proc.stdin is None:
+            return False
+        try:
+            self.proc.stdin.write("\n".join(commands) + "\n")
+            self.proc.stdin.flush()
+            return True
+        except OSError:
+            return False
+
+    def _on_live_option_toggle(self) -> None:
+        if self._send_live_commands(self._build_live_option_commands()):
+            sharp_txt = "ON (0.45)" if self.sharpen_var.get() else "OFF"
+            gaze_txt = "ON" if self.gaze_var.get() else "OFF"
+            mir_txt = "ON" if self.mirror_var.get() else "OFF"
+            self.detail_var.set(f"Live: Sharpen={sharp_txt} | Gaze={gaze_txt} | Mirror={mir_txt}")
 
     def _on_mode_change(self) -> None:
         if self.mode_var.get() == "steamvr":
@@ -295,6 +322,7 @@ class LauncherApp:
         threading.Thread(target=_run, daemon=True).start()
 
     def start_stream(self) -> None:
+        self._restart_after_id = None
         if self.proc is not None and self.proc.poll() is None:
             return
         py = str(VENV_PYTHON if VENV_PYTHON.is_file() else sys.executable)
@@ -337,12 +365,14 @@ class LauncherApp:
         self.proc = subprocess.Popen(
             cmd,
             cwd=str(PC_HOST_DIR),
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
             creationflags=NO_WINDOW,
         )
+        self._proc_job = assign_kill_on_close_job(self.proc)
         threading.Thread(target=self._reader_thread, args=(self.proc,), daemon=True).start()
         if self.link_var.get() == "usb":
             self.launch_phone_app()
@@ -354,7 +384,7 @@ class LauncherApp:
             if clean:
                 self.log_q.put(f"LOG:{clean}")
         code = proc.poll()
-        self.log_q.put(f"EXIT:{code}")
+        self.log_q.put(f"EXIT:{id(proc)}:{code}")
 
     def _poll_logs(self) -> None:
         try:
@@ -371,28 +401,41 @@ class LauncherApp:
                     elif any(tag in txt for tag in ("[adb] ERROR", "[wifi]", "[net] waiting", "[gpu] GL_RENDERER", "[pose] client")):
                         self.detail_var.set(txt[:72])
                 elif msg.startswith("EXIT:"):
-                    if self.proc is not None and self.proc.poll() is not None:
+                    parts = msg.split(":", 2)
+                    proc_id = int(parts[1]) if len(parts) == 3 and parts[1].isdigit() else None
+                    if self.proc is not None and (proc_id is None or proc_id == id(self.proc)) and self.proc.poll() is not None:
                         self.status_var.set("Stopped (click Start to resume)")
         except queue.Empty:
             pass
         self.root.after(150, self._poll_logs)
 
     def stop_stream(self) -> None:
-        if self.proc is not None:
+        if self._restart_after_id is not None:
             try:
-                self.proc.terminate()
-                self.proc.wait(timeout=2.5)
+                self.root.after_cancel(self._restart_after_id)
             except Exception:
-                try:
-                    self.proc.kill()
-                except Exception:
-                    pass
+                pass
+            self._restart_after_id = None
+        if self.proc is not None or self._proc_job is not None:
+            terminate_process_tree(
+                self.proc,
+                self._proc_job,
+                graceful_stdin_cmd="QUIT\n",
+                timeout_sec=1.2,
+            )
             self.proc = None
+            self._proc_job = None
         self.status_var.set("Stopped")
 
     def restart_stream(self) -> None:
+        if self._restart_after_id is not None:
+            try:
+                self.root.after_cancel(self._restart_after_id)
+            except Exception:
+                pass
+            self._restart_after_id = None
         self.stop_stream()
-        self.root.after(150, self.start_stream)
+        self._restart_after_id = self.root.after(150, self.start_stream)
 
     def on_close(self) -> None:
         self.stop_stream()

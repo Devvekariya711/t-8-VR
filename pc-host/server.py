@@ -15,6 +15,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from desktop_capture import DesktopCapturer
 from gaze_input import GazeMouseController
@@ -760,6 +761,90 @@ def _video_accept_loop(
         force_idr_ev.set()
 
 
+def _parse_ctrl_bool(token: str) -> bool | None:
+    low = token.strip().lower()
+    if low in ("1", "true", "on", "yes"):
+        return True
+    if low in ("0", "false", "off", "no"):
+        return False
+    return None
+
+
+def _stdin_control_loop(
+    content_lock: threading.Lock,
+    content: ContentState,
+    calib_lock: threading.Lock,
+    calib: CalibState,
+    stop_ev: threading.Event,
+    stdin_stream: Any = None,
+) -> None:
+    """Line-based control channel when launched headless with piped stdin (GUI launcher)."""
+    stream = sys.stdin if stdin_stream is None else stdin_stream
+    if stream is None:
+        return
+    try:
+        if stream.isatty():
+            return
+    except Exception:
+        pass
+
+    while not stop_ev.is_set():
+        try:
+            line = stream.readline()
+        except Exception:
+            return
+        if not line:
+            return
+
+        parts = line.strip().split()
+        if not parts:
+            continue
+        verb = parts[0].upper()
+        arg = parts[1] if len(parts) > 1 else ""
+
+        if verb in ("QUIT", "EXIT"):
+            print("[ctrl] quit requested")
+            stop_ev.set()
+            return
+        if verb == "SHARPEN":
+            parsed_bool = _parse_ctrl_bool(arg)
+            if parsed_bool is not None:
+                val = 0.45 if parsed_bool else 0.0
+            else:
+                try:
+                    val = max(0.0, min(1.0, float(arg)))
+                except ValueError:
+                    continue
+            with content_lock:
+                content.pc_sharpen = round(val, 3)
+            print(f"[clarity] PC pre-encode sharpen -> {val:.2f} (live)")
+        elif verb == "GAZE":
+            parsed_bool = _parse_ctrl_bool(arg)
+            if parsed_bool is None:
+                continue
+            with content_lock:
+                content.gaze_enabled = parsed_bool
+            print(f"[gaze] hands-free gaze clicker -> {'ON' if parsed_bool else 'OFF'}")
+        elif verb == "MIRROR":
+            parsed_bool = _parse_ctrl_bool(arg)
+            if parsed_bool is None:
+                continue
+            with content_lock:
+                content.mirror_enabled = parsed_bool
+            print(f"[mirror] PC spectator window -> {'ON' if parsed_bool else 'OFF'}")
+        elif verb == "SUBS":
+            parsed_bool = _parse_ctrl_bool(arg)
+            if parsed_bool is None:
+                continue
+            with content_lock:
+                content.subs_enabled = parsed_bool
+            print(f"[subs] subtitles -> {'ON' if parsed_bool else 'OFF'}")
+        elif verb == "RECENTER":
+            with content_lock:
+                content.recenter_6dof_req = True
+            print("[calib] center requested via ctrl")
+
+
 def _keyboard_calib_loop(
     calib_lock: threading.Lock,
     calib: CalibState,
@@ -1259,10 +1344,16 @@ def run_server(
         args=(calib_lock, calib, content_lock, content, opentrack, pose_sock_holder, stop_ev),
         daemon=True,
     )
+    t_ctrl = threading.Thread(
+        target=_stdin_control_loop,
+        args=(content_lock, content, calib_lock, calib, stop_ev),
+        daemon=True,
+    )
     t_pose.start()
     t_video.start()
     t_enc.start()
     t_keys.start()
+    t_ctrl.start()
 
     print(f"[net] listening on {bind_host}:{POSE_PORT} (pose+calib) and {bind_host}:{VIDEO_PORT} (video)")
     print("[net] waiting for Android client... (Ctrl+C to stop)")
