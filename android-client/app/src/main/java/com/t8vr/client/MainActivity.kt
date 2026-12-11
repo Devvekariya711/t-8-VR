@@ -33,6 +33,7 @@ import android.widget.TextView
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.round
 
 class MainActivity : Activity() {
@@ -227,10 +228,18 @@ class MainActivity : Activity() {
                 }
             }
         }
-        // Compute landscape physical pixels-per-mm from real display metrics
+        // Compute landscape physical pixels-per-mm and invariant display size from real metrics
         val dm = resources.displayMetrics
         val landscapeDpi = max(dm.xdpi, dm.ydpi).coerceAtLeast(120f)
         renderer.pxPerMm = landscapeDpi / 25.4f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = windowManager.currentWindowMetrics.bounds
+            renderer.physicalWidthPx = max(b.width(), b.height())
+            renderer.physicalHeightPx = min(b.width(), b.height())
+        } else {
+            renderer.physicalWidthPx = max(dm.widthPixels, dm.heightPixels)
+            renderer.physicalHeightPx = min(dm.widthPixels, dm.heightPixels)
+        }
         renderer.onKeyboardOutcome = { outcome -> dispatchKeyboardOutcome(outcome) }
         loadSavedCalibration()
         applyIntentOverrides()
@@ -977,6 +986,9 @@ class MainActivity : Activity() {
             nativeSurfaceH = glView.height
         }
         if (nativeSurfaceW <= 0 || nativeSurfaceH <= 0) return
+        renderer.physicalWidthPx = nativeSurfaceW
+        renderer.physicalHeightPx = nativeSurfaceH
+        renderer.renderScale = scale
         if (abs(scale - appliedScale) < 0.02f) return
         appliedScale = scale
         val targetW = ((nativeSurfaceW * scale).toInt() and 0x7FFFFFFE).coerceAtLeast(960)
@@ -1009,7 +1021,7 @@ class MainActivity : Activity() {
             forcedStage = forcedGovStage,
         )
 
-        if (dec.stageChanged || abs(renderer.softDim - dec.softDim) > 0.02f) {
+        if (dec.stageChanged || abs(renderer.softDim - dec.softDim) > 0.02f || abs(dec.renderScale - appliedScale) >= 0.02f) {
             govStage = dec.stage
             govForce60Hz = dec.force60Hz
             govMinPanel = dec.minPanelBrightness

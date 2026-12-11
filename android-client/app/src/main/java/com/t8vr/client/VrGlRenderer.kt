@@ -24,22 +24,25 @@ class VrGlRenderer(
 
     @Volatile var atwEnabled = true
     @Volatile var lensWarpEnabled = true
-    @Volatile var predictEnabled = true
+    @Volatile var predictEnabled = false
     @Volatile var gridEnabled = false
     @Volatile var casStrength = 0.55f
     @Volatile var softDim = 1.0f
     @Volatile var colorBlindMode = 0 // 0=OFF, 1=Protan, 2=Deutan, 3=Tritan
     @Volatile var videoWidthPx = 2340
     @Volatile var videoHeightPx = 1080
-    @Volatile var screenIpdMm = 74.0f
-    @Volatile var zoom = 1.11f
-    @Volatile var k1 = 0.25f
-    @Volatile var k2 = 0.06f
-    @Volatile var caOffset = 0.0f
+    @Volatile var screenIpdMm = 71.5f
+    @Volatile var zoom = 0.87f
+    @Volatile var k1 = 0.55f
+    @Volatile var k2 = -0.04f
+    @Volatile var caOffset = 0.012f
     @Volatile var renderFovDeg = 110.0f
     @Volatile var viewFovDeg = 96.0f
     @Volatile var renderAspect = 1.0f
     @Volatile var pxPerMm = 15.294f
+    @Volatile var physicalWidthPx = 0
+    @Volatile var physicalHeightPx = 0
+    @Volatile var renderScale = 1.0f
     @Volatile var renderFps = 0f
     @Volatile var echoLatencyMs = 0f
     @Volatile var drawSubmitMs = 0f
@@ -297,14 +300,14 @@ class VrGlRenderer(
         GLES30.glUniform1i(uLensWarpEnabledLoc, if (lensWarpEnabled) 1 else 0)
         GLES30.glUniformMatrix3fv(uDeltaRotLoc, 1, false, deltaRot, 0)
 
-        val eyeAspect = (viewW * 0.5f) / viewH.coerceAtLeast(1)
+        val eyeAspect = computeEyeAspect(physicalWidthPx, physicalHeightPx, viewW, viewH)
         val tanViewY = tan(Math.toRadians(viewFovDeg * 0.5)).toFloat()
         val tanViewX = tanViewY * eyeAspect
         val tanRenderY = tan(Math.toRadians(renderFovDeg * 0.5)).toFloat()
         val tanRenderX = tanRenderY * renderAspect
 
-        val halfScreenMm = (viewW * 0.5f) / pxPerMm.coerceAtLeast(1f)
-        val centerShiftNdc = (1.0f - (screenIpdMm / halfScreenMm)).coerceIn(-0.45f, 0.45f)
+        val halfScreenMm = computeHalfScreenMm(physicalWidthPx, viewW, pxPerMm, renderScale)
+        val centerShiftNdc = computeCenterShiftNdc(screenIpdMm, halfScreenMm)
 
         GLES30.glUniform2f(uTanRenderLoc, tanRenderX, tanRenderY)
         GLES30.glUniform2f(uTanViewLoc, tanViewX, tanViewY)
@@ -393,6 +396,36 @@ class VrGlRenderer(
     }
 
     companion object {
+        /** Compute physical single-eye aspect ratio invariant under thermal buffer scaling. */
+        fun computeEyeAspect(
+            physicalWidthPx: Int,
+            physicalHeightPx: Int,
+            viewW: Int,
+            viewH: Int,
+        ): Float {
+            val usePhys = physicalWidthPx > 0 && physicalHeightPx > 0
+            val w = if (usePhys) physicalWidthPx else viewW
+            val h = if (usePhys) physicalHeightPx else viewH
+            return (w * 0.5f) / h.coerceAtLeast(1)
+        }
+
+        /** Compute physical half-display width in mm so SurfaceHolder.setFixedSize never shifts IPD. */
+        fun computeHalfScreenMm(
+            physicalWidthPx: Int,
+            viewW: Int,
+            pxPerMm: Float,
+            renderScale: Float,
+        ): Float {
+            val effWidthPx = if (physicalWidthPx > 0) physicalWidthPx else viewW
+            val effPxPerMm = if (physicalWidthPx > 0) pxPerMm else (pxPerMm * renderScale.coerceAtLeast(0.25f))
+            return (effWidthPx * 0.5f) / effPxPerMm.coerceAtLeast(1f)
+        }
+
+        /** Compute per-eye NDC optical center shift from calibrated physical screen IPD in mm. */
+        fun computeCenterShiftNdc(screenIpdMm: Float, halfScreenMm: Float): Float {
+            return (1.0f - (screenIpdMm / halfScreenMm.coerceAtLeast(1f))).coerceIn(-0.45f, 0.45f)
+        }
+
         private const val VERT_SRC = """#version 300 es
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
