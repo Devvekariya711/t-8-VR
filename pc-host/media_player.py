@@ -1,21 +1,47 @@
-"""PyAV-powered local video & spherical VR180/VR360/SBS/OU media source."""
+"""PyAV-powered local video, direct still image, and spherical VR180/VR360/SBS/OU media source."""
 
 from __future__ import annotations
 
+from collections import OrderedDict, deque
 import ctypes
+from dataclasses import dataclass
+import hashlib
 import math
 import os
-import re
-import time
-from collections import deque
-from dataclasses import dataclass
 from pathlib import Path
+import re
+import struct
+import threading
+import time
 from typing import Any
+import uuid
+import zlib
 
 import av
+import cv2
 import numpy as np
 
-MEDIA_LAYOUTS = ("flat", "sbs", "ou", "vr180", "vr360", "vr360_tb")
+MEDIA_LAYOUTS = ("flat", "sbs", "ou", "sbs_immersive", "vr180", "vr360", "vr360_tb")
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+_ROOT = Path(__file__).resolve().parent
+_DEFAULT_CACHE_DIR = _ROOT / ".menu-cache"
+_STILL_LRU_LOCK = threading.Lock()
+_STILL_LRU: OrderedDict[tuple[str, int, int, int], tuple[int, int, int, int, bytes]] = OrderedDict()
+_STILL_LRU_MAX = 3
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class _WAVEFORMATEX(ctypes.Structure):
@@ -169,17 +195,186 @@ class MediaFrame:
     bgra_bytes: bytes = b""
     pts_sec: float = 0.0
     duration_sec: float = 0.0
+    upload_seq: int = 0
 
 
-def detect_media_layout(path: str | Path, width: int = 0, height: int = 0) -> str:
-    """Infer VR/3D projection layout from filename tags and dimensions."""
-    name = Path(path).stem.lower()
+def _probe_image_dimensions(path: Path) -> tuple[int, int]:
+    """Read PNG/JPEG/WebP image dimensions from file headers without decoding pixels."""
+    if not path.is_file():
+        return 0, 0
+    try:
+        with path.open("rb") as f:
+            head = f.read(65536)
+    except OSError:
+        return 0, 0
+    if len(head) < 16:
+        return 0, 0
+
+    # PNG IHDR
+    if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24 and head[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", head[16:24])
+        return int(w), int(h)
+
+    # WebP RIFF
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP" and len(head) >= 30:
+        chunk = head[12:16]
+        if chunk == b"VP8X" and len(head) >= 30:
+            w = 1 + int.from_bytes(head[24:27], "little")
+            h = 1 + int.from_bytes(head[27:30], "little")
+            return w, h
+        if chunk == b"VP8 " and len(head) >= 30 and head[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack("<HH", head[26:30])
+            return w & 0x3FFF, h & 0x3FFF
+        if chunk == b"VP8L" and len(head) >= 25 and head[20] == 0x2F:
+            b0, b1, b2, b3 = head[21:25]
+            bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return w, h
+
+    # JPEG SOF scan
+    if head[:2] == b"\xff\xd8":
+        pos = 2
+        n = len(head)
+        while pos + 4 <= n:
+            if head[pos] != 0xFF:
+                pos += 1
+                continue
+            while pos < n and head[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = head[pos]
+            pos += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", head[pos : pos + 2])[0]
+            if seg_len < 2:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if pos + 7 <= n:
+                    h, w = struct.unpack(">HH", head[pos + 3 : pos + 7])
+                    return int(w), int(h)
+                break
+            pos += seg_len
+
+    return 0, 0
+
+
+def _read_image_xmp_text(path: Path) -> str:
+    """Scan initial header bytes / PNG text chunks for XMP GPano / VR180 metadata."""
+    if not path.is_file():
+        return ""
+    try:
+        with path.open("rb") as f:
+            head = f.read(262144)
+    except OSError:
+        return ""
+
+    chunks_text: list[str] = []
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        pos = 8
+        n = len(head)
+        while pos + 8 <= n:
+            length = struct.unpack(">I", head[pos : pos + 4])[0]
+            ctype = head[pos + 4 : pos + 8]
+            data_start = pos + 8
+            data_end = data_start + length
+            if data_end > n:
+                break
+            if ctype in (b"tEXt", b"iTXt"):
+                chunks_text.append(head[data_start:data_end].decode("utf-8", errors="ignore"))
+            elif ctype == b"zTXt":
+                raw = head[data_start:data_end]
+                nul = raw.find(b"\x00")
+                if nul >= 0 and nul + 2 < len(raw):
+                    try:
+                        chunks_text.append(zlib.decompress(raw[nul + 2 :]).decode("utf-8", errors="ignore"))
+                    except Exception:
+                        pass
+            elif ctype == b"IDAT":
+                break
+            pos = data_end + 4
+
+    raw_text = head.decode("latin-1", errors="ignore")
+    if chunks_text:
+        raw_text += "\n" + "\n".join(chunks_text)
+    return raw_text
+
+
+def _stereo_pair_correlation(half_a: np.ndarray, half_b: np.ndarray) -> float:
+    """Compute max normalized Pearson correlation allowing +/-10% horizontal stereo disparity."""
+    if half_a.size == 0 or half_b.size == 0 or half_a.shape != half_b.shape:
+        return 0.0
+    a = cv2.resize(half_a, (64, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+    b = cv2.resize(half_b, (64, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+    max_shift = 6  # ~10% of 64px width
+    best_r = -1.0
+    for shift in range(-max_shift, max_shift + 1):
+        if shift == 0:
+            sa, sb = a, b
+        elif shift > 0:
+            sa, sb = a[:, shift:], b[:, :-shift]
+        else:
+            k = -shift
+            sa, sb = a[:, :-k], b[:, k:]
+        va = sa - float(sa.mean())
+        vb = sb - float(sb.mean())
+        denom = float(np.sqrt(np.sum(va * va) * np.sum(vb * vb)))
+        if denom <= 1e-6:
+            # Uniform halves should not falsely trigger stereo correlation
+            continue
+        r = float(np.sum(va * vb) / denom)
+        if r > best_r:
+            best_r = r
+    return best_r
+
+
+def _load_fast_proxy_gray(path: Path) -> np.ndarray | None:
+    """Load a small grayscale proxy for stereo structural probing."""
+    if not path.is_file():
+        return None
+    try:
+        ext = path.suffix.lower()
+        if ext in (".jpg", ".jpeg"):
+            raw = np.fromfile(str(path), dtype=np.uint8)
+            bgr = cv2.imdecode(raw, cv2.IMREAD_REDUCED_GRAYSCALE_8)
+            if bgr is not None and bgr.size > 0:
+                return bgr
+        raw = np.fromfile(str(path), dtype=np.uint8)
+        gray = cv2.imdecode(raw, cv2.IMREAD_GRAYSCALE)
+        if gray is None or gray.size == 0:
+            return None
+        return cv2.resize(gray, (128, 128), interpolation=cv2.INTER_AREA)
+    except Exception:
+        return None
+
+
+def detect_media_layout(
+    path: str | Path,
+    width: int = 0,
+    height: int = 0,
+    img_bgr: np.ndarray | None = None,
+) -> str:
+    """Infer VR/3D projection layout from filename tags, XMP/GPano metadata, and stereo structure."""
+    p = Path(path)
+    name = p.stem.lower()
     tokens = set(re.split(r"[^a-z0-9]+", name))
 
     is_360 = "360" in tokens or "vr360" in tokens or "360" in name
     is_180 = "180" in tokens or "vr180" in tokens or "180x180" in name
     is_tb = bool(tokens & {"tb", "ou", "ab", "3dv", "topbottom", "overunder"})
     is_sbs = bool(tokens & {"sbs", "lr", "3dh", "hsbs", "sidebyside", "3d"})
+
+    is_image = p.suffix.lower() in IMAGE_EXTENSIONS
+    if is_image and (width <= 0 or height <= 0):
+        if img_bgr is not None and img_bgr.size > 0:
+            height, width = img_bgr.shape[:2]
+        elif p.is_file():
+            width, height = _probe_image_dimensions(p)
 
     if is_360 and is_tb:
         return "vr360_tb"
@@ -191,9 +386,72 @@ def detect_media_layout(path: str | Path, width: int = 0, height: int = 0) -> st
         return "sbs"
     if is_tb:
         return "ou"
+
+    if is_image:
+        aspect = (width / float(height)) if (width > 0 and height > 0) else 0.0
+        xmp = _read_image_xmp_text(p)
+        if xmp:
+            xmp_low = xmp.lower()
+            has_equirect = "gpano:projectiontype" in xmp_low and "equirectangular" in xmp_low
+            has_vr180 = "vr180" in xmp_low or ("gcamera:" in xmp_low and "stereomode" in xmp_low)
+            if has_vr180:
+                return "vr180"
+            if has_equirect:
+                if 0.92 <= aspect <= 1.08:
+                    return "vr360_tb"
+                if 1.85 <= aspect <= 2.15:
+                    return "vr360"
+
+        parent_low = p.parent.name.lower()
+        parent_tokens = set(re.split(r"[^a-z0-9]+", parent_low))
+        parent_is_360 = "360" in parent_low or bool(parent_tokens & {"vr", "vr360", "360"})
+        parent_is_pano = parent_is_360 or "pano" in parent_low or "panorama" in parent_low
+
+        # 1:1 Square high-res (e.g., 4K-16K VR360 TB stereo equirectangular renders)
+        if width >= 2048 and 0.95 <= aspect <= 1.05:
+            gray: np.ndarray | None = None
+            if img_bgr is not None and img_bgr.size > 0:
+                gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+            elif p.is_file():
+                gray = _load_fast_proxy_gray(p)
+            if gray is not None and gray.shape[0] >= 4:
+                mid = gray.shape[0] // 2
+                r = _stereo_pair_correlation(gray[:mid, :], gray[mid : mid * 2, :])
+                if r >= 0.55:
+                    return "vr360_tb"
+            if parent_is_360:
+                return "vr360_tb"
+            return "flat"
+
+        # 2:1 Panorama (VR180 SBS pair or mono VR360 equirectangular)
+        if width >= 2048 and 1.92 <= aspect <= 2.08:
+            gray = None
+            if img_bgr is not None and img_bgr.size > 0:
+                gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+            elif p.is_file():
+                gray = _load_fast_proxy_gray(p)
+            if gray is not None and gray.shape[1] >= 4:
+                mid = gray.shape[1] // 2
+                r = _stereo_pair_correlation(gray[:, :mid], gray[:, mid : mid * 2])
+                if r >= 0.55:
+                    return "vr180"
+            if width >= 3840 or parent_is_pano:
+                return "vr360"
+            return "flat"
+
     if width > 0 and height > 0 and (width / float(height)) >= 2.8:
         return "sbs"
     return "flat"
+
+
+def detect_image_layout(
+    path: str | Path,
+    width: int = 0,
+    height: int = 0,
+    img_bgr: np.ndarray | None = None,
+) -> str:
+    """Lightweight layout detection wrapper for image files."""
+    return detect_media_layout(path, width=width, height=height, img_bgr=img_bgr)
 
 
 def _plane_to_tight_bytes(plane: Any, width: int, height: int) -> bytes:
@@ -220,13 +478,11 @@ def _make_procedural_vr_bgra(width: int, height: int, layout: str, phase: float)
 
     if layout in ("sbs", "vr180"):
         half = width // 2
-        # Left eye: cyan marker bar shifted right slightly; Right eye: amber marker shifted left
         img[:, :half, 0] = np.clip(img[:, :half, 0].astype(np.int16) + 28, 0, 255).astype(np.uint8)
         img[:, half:, 2] = np.clip(img[:, half:, 2].astype(np.int16) + 28, 0, 255).astype(np.uint8)
         cx_off = int(half * 0.22 * math.sin(phase))
         cy = int(height * (0.5 + 0.12 * math.cos(phase * 1.4)))
         bh, bw = max(24, height // 10), max(24, half // 10)
-        # Apply stereo disparity between Left and Right halves for real 3D pop
         disp = max(6, half // 28)
         for eye_i, (x_start, col) in enumerate(((0, (255, 220, 40)), (half, (40, 175, 255)))):
             cx = x_start + half // 2 + cx_off + (disp if eye_i == 0 else -disp)
@@ -249,21 +505,27 @@ def _make_procedural_vr_bgra(width: int, height: int, layout: str, phase: float)
 
 
 class MediaPlayer:
-    """Real-time video decoder and frame scheduler for 2D, 3D-SBS/OU, VR180, and VR360."""
+    """Real-time video and direct still-image decoder for 2D, 3D-SBS/OU, VR180, and VR360."""
 
     def __init__(
         self,
         source: str | Path | None = None,
         layout: str = "auto",
         loop: bool = True,
-        max_edge: int = 3840,
+        max_edge: int | None = None,
         enable_audio: bool = True,
+        cache_dir: Path | None = None,
     ) -> None:
         self.source = str(source) if source is not None else None
         self.requested_layout = layout
         self.loop = loop
-        self.max_edge = max_edge
+        self.is_image = bool(self.source is not None and Path(self.source).suffix.lower() in IMAGE_EXTENSIONS)
+        if max_edge is None:
+            self.max_edge = 4096 if self.is_image else 3840
+        else:
+            self.max_edge = max(64, int(max_edge))
         self.enable_audio = enable_audio
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else _DEFAULT_CACHE_DIR
 
         self._container: av.container.InputContainer | None = None
         self._stream: av.video.stream.VideoStream | None = None
@@ -284,14 +546,133 @@ class MediaPlayer:
         self._wall_origin = time.perf_counter()
         self._pts_origin: float | None = None
         self._latest: MediaFrame | None = None
+        self._latest_bgr: np.ndarray | None = None
         self._demo_t0 = time.perf_counter()
 
         if self.source is not None:
-            self._open_file()
+            if self.is_image:
+                self._open_image()
+            else:
+                self._open_file()
         else:
             init_layout = "vr180" if layout == "auto" else layout
             self.layout = init_layout
             self._latest = self._build_demo_frame(0.0)
+
+    def _open_image(self) -> None:
+        assert self.source is not None
+        p = Path(self.source)
+        if not p.is_file():
+            raise FileNotFoundError(f"Image file not found: {p}")
+
+        resolved = p.resolve()
+        st = resolved.stat()
+        lru_key = (str(resolved), st.st_mtime_ns, st.st_size, self.max_edge)
+        orig_w, orig_h = _probe_image_dimensions(resolved)
+
+        with _STILL_LRU_LOCK:
+            cached = _STILL_LRU.get(lru_key)
+            if cached is not None:
+                _STILL_LRU.move_to_end(lru_key)
+                w, h, cw, ch, bgra_bytes = cached
+                if self.requested_layout == "auto":
+                    arr_bgra = np.frombuffer(bgra_bytes, dtype=np.uint8).reshape(h, w, 4)
+                    self.layout = detect_media_layout(resolved, cw or w, ch or h, img_bgr=arr_bgra[:, :, :3])
+                else:
+                    self.layout = self.requested_layout
+                self._seq = 1
+                self._latest_bgr = None
+                self._latest = MediaFrame(
+                    seq=1,
+                    upload_seq=1,
+                    layout=self.layout,
+                    width=w,
+                    height=h,
+                    is_yuv=False,
+                    bgra_bytes=bgra_bytes,
+                    pts_sec=0.0,
+                    duration_sec=0.0,
+                )
+                return
+
+        digest = hashlib.sha256(f"{resolved}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")).hexdigest()
+        disk_cache = self.cache_dir / f"still_{digest}_{self.max_edge}.jpg"
+
+        bgr: np.ndarray | None = None
+        loaded_from_disk_cache = False
+        if disk_cache.is_file():
+            try:
+                raw_c = np.fromfile(str(disk_cache), dtype=np.uint8)
+                bgr = cv2.imdecode(raw_c, cv2.IMREAD_COLOR)
+                if bgr is not None and bgr.size > 0:
+                    loaded_from_disk_cache = True
+            except Exception:
+                bgr = None
+
+        if bgr is None:
+            raw = np.fromfile(str(resolved), dtype=np.uint8)
+            bgr = cv2.imdecode(raw, cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
+                raise ValueError(f"Could not decode image: {resolved}")
+            orig_h, orig_w = bgr.shape[:2]
+            if max(orig_w, orig_h) > self.max_edge:
+                ratio = self.max_edge / float(max(orig_w, orig_h))
+                nw = max(2, int(round(orig_w * ratio)) & ~1)
+                nh = max(2, int(round(orig_h * ratio)) & ~1)
+                bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+                try:
+                    ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                    if ok:
+                        _atomic_write_bytes(disk_cache, encoded.tobytes())
+                except Exception:
+                    pass
+        else:
+            if orig_w <= 0 or orig_h <= 0:
+                orig_h, orig_w = bgr.shape[:2]
+
+        h, w = bgr.shape[:2]
+        if max(w, h) > self.max_edge:
+            ratio = self.max_edge / float(max(w, h))
+            nw = max(2, int(round(w * ratio)) & ~1)
+            nh = max(2, int(round(h * ratio)) & ~1)
+            bgr = cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+            h, w = bgr.shape[:2]
+            if not loaded_from_disk_cache:
+                try:
+                    ok, encoded = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                    if ok:
+                        _atomic_write_bytes(disk_cache, encoded.tobytes())
+                except Exception:
+                    pass
+
+        self.layout = (
+            detect_media_layout(resolved, orig_w or w, orig_h or h, img_bgr=bgr)
+            if self.requested_layout == "auto"
+            else self.requested_layout
+        )
+
+        bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
+        bgra_bytes = np.ascontiguousarray(bgra).tobytes()
+        self._latest_bgr = bgr
+
+        with _STILL_LRU_LOCK:
+            _STILL_LRU[lru_key] = (w, h, orig_w or w, orig_h or h, bgra_bytes)
+            _STILL_LRU.move_to_end(lru_key)
+            while len(_STILL_LRU) > _STILL_LRU_MAX:
+                _STILL_LRU.popitem(last=False)
+
+        self._seq = 1
+        self._latest = MediaFrame(
+            seq=1,
+            upload_seq=1,
+            layout=self.layout,
+            width=w,
+            height=h,
+            is_yuv=False,
+            bgra_bytes=bgra_bytes,
+            pts_sec=0.0,
+            duration_sec=0.0,
+        )
 
     def _open_file(self) -> None:
         assert self.source is not None
@@ -384,6 +765,7 @@ class MediaPlayer:
         self._seq += 1
         self._latest = MediaFrame(
             seq=self._seq,
+            upload_seq=self._seq,
             layout=self.layout,
             width=frame.width,
             height=frame.height,
@@ -400,6 +782,7 @@ class MediaPlayer:
         w, h = (1280, 640) if self.layout in ("sbs", "vr180", "vr360", "vr360_tb") else (1280, 720)
         return MediaFrame(
             seq=self._seq,
+            upload_seq=self._seq,
             layout=self.layout,
             width=w,
             height=h,
@@ -436,6 +819,10 @@ class MediaPlayer:
 
     def get_frame(self) -> MediaFrame:
         """Advance playback according to presentation timestamps and return the active frame."""
+        if self.is_image:
+            assert self._latest is not None
+            return self._latest
+
         if self.paused and self._latest is not None:
             return self._latest
 
@@ -467,6 +854,9 @@ class MediaPlayer:
         return self._latest
 
     def toggle_pause(self) -> bool:
+        if self.is_image:
+            self.paused = False
+            return False
         self.paused = not self.paused
         if self._audio_sink is not None:
             self._audio_sink.pause(self.paused)
@@ -476,7 +866,7 @@ class MediaPlayer:
         return self.paused
 
     def seek(self, delta_sec: float) -> None:
-        if self._container is None or self._stream is None:
+        if self.is_image or self._container is None or self._stream is None:
             return
         target = max(0.0, self.current_pts_sec + delta_sec)
         if self.duration_sec > 0.0:
@@ -542,3 +932,4 @@ class MediaPlayer:
             except Exception:
                 pass
             self._container = None
+        self._latest_bgr = None

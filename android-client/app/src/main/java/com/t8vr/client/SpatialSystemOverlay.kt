@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.os.SystemClock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -19,7 +20,10 @@ import kotlin.math.min
 class SpatialSystemOverlay {
 
     enum class OverlayMode { HIDDEN, DISCONNECT, MENU }
-    enum class MenuTab { CONTROLS, DISPLAY, COMFORT }
+    enum class MenuTab { CONTROLS, DISPLAY, COMFORT, PC }
+
+    data class RemoteItem(val id: String, val title: String, val icon: Bitmap? = null)
+    data class RemoteWindowSlot(val title: String, val scale: Float = 1f, val curved: Boolean = true)
 
     data class HostSnapshot(
         val timeText: String = "",
@@ -45,6 +49,30 @@ class SpatialSystemOverlay {
         val reduceMotion: Boolean = false,
         val soundsEnabled: Boolean = true,
         val dwellMs: Long = 850L,
+        val pcMode: String = "desktop",
+        val pcPlaying: Boolean = false,
+        val pcPositionSec: Float = 0f,
+        val pcDurationSec: Float = 0f,
+        val pcFormat: String = "flat",
+        val pcArcDeg: Float = 90f,
+        val pcMbps: Float = 30f,
+        val pcLimitMbps: Float = 30f,
+        val pcMaxMbps: Float = 68f,
+        val pcAutoBitrate: Boolean = true,
+        val pcQualityReason: String = "Waiting for PC",
+        val pcEnvironment: String = "studio",
+        val pcSubsEnabled: Boolean = false,
+        val pcGazeEnabled: Boolean = true,
+        val pcTheater: Boolean = false,
+        val pcBlur: Boolean = false,
+        val pcWindowCaptureAvailable: Boolean = false,
+        val pcWindowSlots: List<RemoteWindowSlot> = emptyList(),
+        val pcCatalogKind: String = "",
+        val pcItems: List<RemoteItem> = emptyList(),
+        val pcCatalogLoading: Boolean = false,
+        val pcCatalogOffset: Int = 0,
+        val pcCatalogTotal: Int = 0,
+        val selectedWindowSlot: Int = 1,
     )
 
     sealed class Action {
@@ -71,6 +99,12 @@ class SpatialSystemOverlay {
         data object ToggleSounds : Action()
         data object ToggleDwellSpeed : Action()
         data object ResetCalibration : Action()
+        data class HostPage(val page: String) : Action()
+        data class HostCommand(val action: String, val value: String = "") : Action()
+        data class HostCatalog(val kind: String, val offset: Int = 0, val refresh: Boolean = false) : Action()
+        data class HostSelect(val kind: String, val id: String, val title: String) : Action()
+        data class HostWindowSlot(val slot: Int) : Action()
+        data object HostBack : Action()
     }
 
     private data class UiButton(
@@ -81,6 +115,7 @@ class SpatialSystemOverlay {
         val selected: Boolean = false,
         val tone: Int = 0, // 0=neutral, 1=accent, 2=green, 3=amber, 4=red
         val cornerRadius: Float = SpatialTokens.CARD_RADIUS,
+        val icon: Bitmap? = null,
         val onTrigger: () -> Action,
     )
 
@@ -112,6 +147,7 @@ class SpatialSystemOverlay {
     private var hoveredId: String? = null
     private var hoverStartMs: Long = 0L
     private var dwellFiredForHover: Boolean = false
+    private var gamepadFocus = false
     private var pressedId: String? = null
     private var pressStartMs: Long = 0L
 
@@ -137,6 +173,7 @@ class SpatialSystemOverlay {
 
     fun showMenu(tab: MenuTab = activeTab, nowMs: Long = System.currentTimeMillis()) {
         activeTab = tab
+        gamepadFocus = false
         mode = OverlayMode.MENU
         visualMode = OverlayMode.MENU
         resetPointer(nowMs)
@@ -162,6 +199,7 @@ class SpatialSystemOverlay {
     fun hide(immediate: Boolean = false) {
         if (mode == OverlayMode.HIDDEN && !immediate) return
         mode = OverlayMode.HIDDEN
+        gamepadFocus = false
         hoveredId = null
         pressedId = null
         if (immediate) visualMode = OverlayMode.HIDDEN
@@ -189,6 +227,7 @@ class SpatialSystemOverlay {
     }
 
     fun onPointerDown(nowMs: Long) {
+        gamepadFocus = false
         if (hoveredId != null) {
             pressedId = hoveredId
             pressStartMs = nowMs
@@ -216,6 +255,26 @@ class SpatialSystemOverlay {
             pressedId = null
             dirty = true
         }
+    }
+
+    fun moveGamepadFocus(dx: Int, dy: Int): Boolean {
+        if (mode == OverlayMode.HIDDEN || (dx == 0 && dy == 0)) return false
+        if (layoutInvalid) {
+            rebuildLayout()
+            layoutInvalid = false
+        }
+        if (buttons.isEmpty()) return false
+        val points = buttons.map { FocusPoint(it.id, it.rect.centerX(), it.rect.centerY()) }
+        val next = focusNext(points, hoveredId, dx, dy) ?: return false
+        if (next != hoveredId) {
+            hoveredId = next
+            hoverStartMs = SystemClock.uptimeMillis()
+            dwellFiredForHover = true
+            pressedId = null
+            dirty = true
+        }
+        gamepadFocus = true
+        return true
     }
 
     fun update(aimU: Float, aimV: Float, onPanel: Boolean, nowMs: Long): Pair<Float, Action?> {
@@ -266,12 +325,13 @@ class SpatialSystemOverlay {
         if (mode != OverlayMode.HIDDEN) {
             val px = aimU * SpatialTokens.CANVAS_W
             val py = aimV * SpatialTokens.CANVAS_H
-            val hitBtn = if (onPanel && visibilitySpring.value > 0.45f) {
+            val gazeHitBtn = if (onPanel && visibilitySpring.value > 0.45f) {
                 buttons.firstOrNull { it.rect.contains(px, py) }
             } else {
                 null
             }
-            val newHover = hitBtn?.id
+            if (gazeHitBtn != null) gamepadFocus = false
+            val newHover = if (gamepadFocus) hoveredId else gazeHitBtn?.id
             if (newHover != hoveredId) {
                 hoveredId = newHover
                 hoverStartMs = nowMs
@@ -335,6 +395,12 @@ class SpatialSystemOverlay {
             dirty = true
             return null
         }
+        if (id == "tab:pc") {
+            activeTab = MenuTab.PC
+            layoutInvalid = true
+            dirty = true
+            return null
+        }
         resetPointer(nowMs)
         return btn.onTrigger()
     }
@@ -387,11 +453,11 @@ class SpatialSystemOverlay {
         // Left Sidebar (x = 42..262)
         val sx0 = 42f
         val sx1 = 262f
-        val tabH = 76f
+        val tabH = 64f
         buttons.add(
             UiButton(
                 "tab:controls",
-                RectF(sx0, 146f, sx1, 146f + tabH),
+                RectF(sx0, 142f, sx1, 142f + tabH),
                 "Controls",
                 selected = activeTab == MenuTab.CONTROLS,
             ) { Action.RecenterYaw },
@@ -399,7 +465,7 @@ class SpatialSystemOverlay {
         buttons.add(
             UiButton(
                 "tab:display",
-                RectF(sx0, 238f, sx1, 238f + tabH),
+                RectF(sx0, 216f, sx1, 216f + tabH),
                 "Display",
                 selected = activeTab == MenuTab.DISPLAY,
             ) { Action.RecenterYaw },
@@ -407,15 +473,23 @@ class SpatialSystemOverlay {
         buttons.add(
             UiButton(
                 "tab:comfort",
-                RectF(sx0, 330f, sx1, 330f + tabH),
+                RectF(sx0, 290f, sx1, 290f + tabH),
                 "Comfort",
                 selected = activeTab == MenuTab.COMFORT,
             ) { Action.RecenterYaw },
         )
         buttons.add(
             UiButton(
+                "tab:pc",
+                RectF(sx0, 364f, sx1, 364f + tabH),
+                "PC",
+                selected = activeTab == MenuTab.PC,
+            ) { Action.RecenterYaw },
+        )
+        buttons.add(
+            UiButton(
                 "menu:setup",
-                RectF(sx0, 468f, sx1, 544f),
+                RectF(sx0, 454f, sx1, 522f),
                 "Phone Setup",
                 tone = 1,
             ) { Action.OpenPhoneSetup },
@@ -616,6 +690,141 @@ class SpatialSystemOverlay {
                     },
                 )
             }
+            MenuTab.PC -> buildPcButtons(x0, x1, gap, colW, rowH, r0, r1, r2)
+        }
+    }
+
+    private var hostPage: String = "home"
+
+    fun setHostPage(page: String) {
+        hostPage = page
+        layoutInvalid = true
+        dirty = true
+    }
+
+    private fun buildPcButtons(x0: Float, x1: Float, gap: Float, colW: Float, rowH: Float,
+                               r0: Float, r1: Float, r2: Float) {
+        if (snapshot.pcCatalogKind.isNotEmpty()) {
+            buttons.add(UiButton("pc:back", RectF(x0, 604f, x0 + 180f, 664f), "Back") { Action.HostBack })
+            val mid = (x1 + x0) * .5f
+            buttons.add(UiButton("pc:prev", RectF(x0 + 198f, 604f, mid - 10f, 664f), "Previous") {
+                Action.HostCatalog(snapshot.pcCatalogKind, (snapshot.pcCatalogOffset - 6).coerceAtLeast(0))
+            })
+            buttons.add(UiButton("pc:next", RectF(mid + 10f, 604f, x1 - 198f, 664f), "Next") {
+                Action.HostCatalog(snapshot.pcCatalogKind, snapshot.pcCatalogOffset + 6)
+            })
+            buttons.add(UiButton("pc:refresh", RectF(x1 - 180f, 604f, x1, 664f), "Refresh") {
+                Action.HostCatalog(snapshot.pcCatalogKind, snapshot.pcCatalogOffset, refresh = true)
+            })
+            snapshot.pcItems.take(6).forEachIndexed { index, item ->
+                val col = index % 2
+                val row = index / 2
+                val left = x0 + col * (colW + gap)
+                val top = r0 + row * (rowH + gap)
+                val kind = snapshot.pcCatalogKind
+                val slotName = listOf("Left", "Center", "Right")[snapshot.selectedWindowSlot.coerceIn(0, 2)]
+                buttons.add(UiButton("pc:item:$index", RectF(left, top, left + colW, top + rowH), item.title.take(32),
+                    if (kind == "windows") "Assign to $slotName display" else "Select", icon = item.icon) {
+                    Action.HostSelect(kind, item.id, item.title)
+                })
+            }
+            if (snapshot.pcItems.isEmpty()) {
+                val label = if (snapshot.pcCatalogLoading) "Searching this PC…" else "No items found"
+                buttons.add(UiButton("pc:empty", RectF(x0, r1, x1, r1 + rowH), label,
+                    if (snapshot.pcCatalogLoading) "The scan runs in the background" else "Refresh to scan again", tone = 3) {
+                    Action.HostCatalog(snapshot.pcCatalogKind, snapshot.pcCatalogOffset, refresh = true)
+                })
+            }
+            return
+        }
+
+        val pcColW = (x1 - x0 - gap * 2f) / 3f
+        fun add(id: String, col: Int, row: Int, title: String, sub: String = "", action: () -> Action) {
+            val left = x0 + col * (pcColW + gap)
+            val top = r0 + row * (rowH + 10f)
+            buttons.add(UiButton(id, RectF(left, top, left + pcColW, top + rowH), title, sub, onTrigger = action))
+        }
+        when (hostPage) {
+            "settings" -> {
+                add("pc:bitrate", 0, 0, "Bitrate ${snapshot.pcMbps.toInt()} Mbps",
+                    if (snapshot.pcAutoBitrate) "Auto · ceiling ${snapshot.pcMaxMbps.toInt()} Mbps" else "Manual target · thermal guarded") {
+                    Action.HostCommand("bitrate", "next")
+                }
+                add("pc:format", 1, 0, "Format: ${snapshot.pcFormat}", "Cycle layout") { Action.HostCommand("cycle_format") }
+                add("pc:environment", 2, 0, "Environment", snapshot.pcEnvironment) { Action.HostCommand("environment") }
+                add("pc:arc-", 0, 1, "Screen arc −15°", "${snapshot.pcArcDeg.toInt()}°") {
+                    Action.HostCommand("arc", (snapshot.pcArcDeg - 15f).coerceIn(55f, 155f).toString())
+                }
+                add("pc:arc+", 1, 1, "Screen arc +15°", "${snapshot.pcArcDeg.toInt()}°") {
+                    Action.HostCommand("arc", (snapshot.pcArcDeg + 15f).coerceIn(55f, 155f).toString())
+                }
+                add("pc:theater", 2, 1, if (snapshot.pcTheater) "Theater: ON" else "Theater: OFF") {
+                    Action.HostCommand("theater", (!snapshot.pcTheater).toString())
+                }
+                add("pc:subs", 0, 2, if (snapshot.pcSubsEnabled) "Subtitles: ON" else "Subtitles: OFF") {
+                    Action.HostCommand("subtitles", (!snapshot.pcSubsEnabled).toString())
+                }
+                add("pc:gaze", 1, 2, if (snapshot.pcGazeEnabled) "Gaze mouse: ON" else "Gaze mouse: OFF") {
+                    Action.HostCommand("gaze", (!snapshot.pcGazeEnabled).toString())
+                }
+                add("pc:blur", 2, 2, if (snapshot.pcBlur) "Menu blur: ON" else "Menu blur: OFF") {
+                    Action.HostCommand("blur", (!snapshot.pcBlur).toString())
+                }
+                buttons.add(UiButton("pc:back", RectF(x0, 604f, x0 + 180f, 664f), "Back") { Action.HostPage("home") })
+            }
+            "windows" -> {
+                val slotW = (x1 - x0 - gap * 2f) / 3f
+                for (slot in 0..2) {
+                    val item = snapshot.pcWindowSlots.getOrNull(slot)
+                    val left = x0 + slot * (slotW + gap)
+                    buttons.add(UiButton("pc:slot:$slot", RectF(left, r0, left + slotW, r0 + rowH),
+                        listOf("Left", "Center", "Right")[slot], item?.title?.ifEmpty { "Empty" } ?: "Empty",
+                        selected = snapshot.selectedWindowSlot == slot) { Action.HostWindowSlot(slot) })
+                }
+                val slot = snapshot.selectedWindowSlot.coerceIn(0, 2)
+                val selected = snapshot.pcWindowSlots.getOrNull(slot)
+                add("pc:pick", 0, 1, "Choose window", selected?.title ?: "Select a slot") { Action.HostCatalog("windows") }
+                add("pc:remove", 1, 1, "Remove from slot") { Action.HostCommand("window_remove") }
+                add("pc:focus", 2, 1, "Focus window") { Action.HostCommand("window_focus") }
+                add("pc:shape", 0, 2, if (selected?.curved != false) "Shape: Curved" else "Shape: Flat") {
+                    Action.HostCommand("window_shape")
+                }
+                add("pc:size-", 1, 2, "Size −", "${((selected?.scale ?: 1f) * 100).toInt()}%") {
+                    Action.HostCommand("window_scale", ((selected?.scale ?: 1f) - .05f).coerceAtLeast(.75f).toString())
+                }
+                add("pc:size+", 2, 2, "Size +", "${((selected?.scale ?: 1f) * 100).toInt()}%") {
+                    Action.HostCommand("window_scale", ((selected?.scale ?: 1f) + .05f).coerceAtMost(1.25f).toString())
+                }
+                buttons.add(UiButton("pc:back", RectF(x0, 604f, x0 + 180f, 664f), "Back") { Action.HostPage("home") })
+            }
+            else -> {
+                val modes = listOf("desktop", "scene", "media", "steamvr", "windows", "mtp")
+                val labels = mapOf("desktop" to "Desktop", "scene" to "3D Room", "media" to "Media",
+                    "steamvr" to "SteamVR", "windows" to "Window displays", "mtp" to "MTP test")
+                val modeIndex = modes.indexOf(snapshot.pcMode).coerceAtLeast(0)
+                val nextMode = modes[(modeIndex + 1) % modes.size]
+                add("pc:mode", 0, 0, "Mode: ${labels[snapshot.pcMode] ?: snapshot.pcMode}", "Next: ${labels[nextMode]}") {
+                    Action.HostCommand("mode", nextMode)
+                }
+                add("pc:play", 1, 0, if (snapshot.pcPlaying) "Pause" else "Play",
+                    if (snapshot.pcDurationSec > 0f) String.format(Locale.US, "%.1f / %.1f min", snapshot.pcPositionSec / 60f, snapshot.pcDurationSec / 60f) else "Media playback") {
+                    Action.HostCommand("play", (!snapshot.pcPlaying).toString())
+                }
+                add("pc:quality", 2, 0, "Quality ${snapshot.pcMbps.toInt()} Mbps",
+                    if (snapshot.pcAutoBitrate) snapshot.pcQualityReason.take(26) else "Manual target") {
+                    Action.HostCommand("bitrate", "next")
+                }
+                add("pc:apps", 0, 1, "App Library", "Windows Start Menu") { Action.HostCatalog("apps") }
+                add("pc:videos", 1, 1, "Videos", "Windows Videos folder") { Action.HostCatalog("media") }
+                add("pc:windows", 2, 1, "Window layout", if (snapshot.pcWindowCaptureAvailable) "Three PC displays" else "Helper not built") {
+                    Action.HostPage("windows")
+                }
+                add("pc:settings", 0, 2, "PC display settings", "Arc, format, environment") { Action.HostPage("settings") }
+                add("pc:environment", 1, 2, "Environment", snapshot.pcEnvironment) { Action.HostCommand("environment") }
+                add("pc:subs", 2, 2, if (snapshot.pcSubsEnabled) "Subtitles: ON" else "Subtitles: OFF") {
+                    Action.HostCommand("subtitles", (!snapshot.pcSubsEnabled).toString())
+                }
+            }
         }
     }
 
@@ -735,6 +944,7 @@ class SpatialSystemOverlay {
                 MenuTab.CONTROLS -> "Control Center"
                 MenuTab.DISPLAY -> "Display & Optics"
                 MenuTab.COMFORT -> "Comfort & Accessibility"
+                MenuTab.PC -> "PC Control"
             }
             canvas.drawText(headerTitle, 314f, 86f, boldPaint)
 
@@ -799,20 +1009,27 @@ class SpatialSystemOverlay {
                 canvas, r, btn.cornerRadius, fill, rim, rimW, fillPaint, strokePaint,
             )
 
+            val textCenterX = if (btn.icon != null) {
+                val iconSize = min(72f, r.height() - 24f)
+                canvas.drawBitmap(btn.icon, null, RectF(r.left + 18f, r.centerY() - iconSize / 2f,
+                    r.left + 18f + iconSize, r.centerY() + iconSize / 2f), fillPaint)
+                r.centerX() + iconSize * .32f
+            } else r.centerX()
+
             val fg = if (btn.selected && !isPressed) SpatialTokens.BTN_SELECTED_FG else SpatialTokens.TEXT_PRIMARY
             val subFg = if (btn.selected && !isPressed) 0xAA0C1521.toInt() else SpatialTokens.TEXT_SECONDARY
             boldPaint.textAlign = Paint.Align.CENTER
             boldPaint.color = fg
             if (btn.sublabel.isEmpty()) {
                 boldPaint.textSize = if (btn.label.length >= 13) 22f else SpatialTokens.TYPE_HEADLINE
-                SpatialTokens.drawCenteredText(canvas, btn.label, r.centerX(), r.centerY(), boldPaint)
+                SpatialTokens.drawCenteredText(canvas, btn.label, textCenterX, r.centerY(), boldPaint)
             } else {
                 boldPaint.textSize = SpatialTokens.TYPE_HEADLINE
-                SpatialTokens.drawCenteredText(canvas, btn.label, r.centerX(), r.centerY() - 15f, boldPaint)
+                SpatialTokens.drawCenteredText(canvas, btn.label, textCenterX, r.centerY() - 15f, boldPaint)
                 textPaint.textAlign = Paint.Align.CENTER
                 textPaint.textSize = SpatialTokens.TYPE_CAPTION
                 textPaint.color = subFg
-                SpatialTokens.drawCenteredText(canvas, btn.sublabel, r.centerX(), r.centerY() + 20f, textPaint)
+                SpatialTokens.drawCenteredText(canvas, btn.sublabel, textCenterX, r.centerY() + 20f, textPaint)
             }
         }
 

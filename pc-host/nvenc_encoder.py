@@ -21,6 +21,7 @@ class NvencZeroLatencyEncoder:
         preset: str = "p1",
         gop_sec: float = 2.0,
         spatial_aq: bool = False,
+        maximum_bitrate_mbps: float = 60.0,
     ) -> None:
         if codec not in ("hevc", "h264"):
             raise ValueError(f"Unsupported codec: {codec!r}")
@@ -29,6 +30,7 @@ class NvencZeroLatencyEncoder:
         self.height = height
         self.fps = fps
         self.bitrate_mbps = float(bitrate_mbps)
+        self.maximum_bitrate_mbps = float(maximum_bitrate_mbps)
 
         codec_name = "hevc_nvenc" if codec == "hevc" else "h264_nvenc"
         self.ctx = av.CodecContext.create(codec_name, "w")
@@ -119,7 +121,10 @@ class NvencZeroLatencyEncoder:
 
     def set_bitrate_mbps(self, bitrate_mbps: float) -> float:
         """Dynamically update NVENC target CBR bitrate without closing the codec context."""
-        clamped = max(4.0, min(60.0, float(bitrate_mbps)))
+        import math
+        if not math.isfinite(float(bitrate_mbps)):
+            raise ValueError("Bitrate must be finite")
+        clamped = max(4.0, min(self.maximum_bitrate_mbps, float(bitrate_mbps)))
         self.bitrate_mbps = clamped
         self.ctx.bit_rate = int(clamped * 1_000_000)
         return clamped

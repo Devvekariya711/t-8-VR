@@ -8,6 +8,14 @@ See:
 - [ROADMAP.md](ROADMAP.md) — Chapter 2 validation, image clarity, comfort/accessibility & final wrap-up log.
 - [KNOWN_LIMITS.md](KNOWN_LIMITS.md) — Honest ground truth separating measured metrics, estimates, and physical hardware limits.
 
+## VR Menu & Work Split
+
+The PC does Windows capture, window placement/curving/scaling, media scanning, app launching, environments, and backdrop blur. The phone remains the stream display and draws only its lightweight head-locked menu, cursor, timewarp, and lens correction. The PC menu tab exposes the Windows Start Menu library, the Windows Videos folder, playback/quality controls, and three saved window slots.
+
+Streaming starts at **30 Mbps**. The host can raise the rate gradually while phone thermal/decoder telemetry and link timing stay healthy; it reduces the rate on heat, decoder backlog, dropped frames, or congestion. The transport ceiling is **68 Mbps over USB** and **80 Mbps over Wi-Fi**. Those ceilings are implementation limits, not measured comfort guarantees; use the phone's automatic thermal governor and stop increasing when its thermal stage rises.
+
+To enable PC window capture, build the native helper from the project root with `powershell -NoProfile -ExecutionPolicy Bypass -File pc-host/native/build_capture.ps1`. App and video lists scan on demand; copy `pc-host/menu.example.json` to `pc-host/menu.json` to set a media folder or quality ceiling.
+
 ## Quick Start (1-Click Desktop Launcher)
 
 1. Plug your Galaxy A35 into the PC over USB (USB Debugging enabled; keep **Battery Protection -> Maximum** on so battery stops charging at 80–85%).
@@ -29,7 +37,7 @@ See:
    # Quality Presets (native=2340x1080, balanced=3520x1620, 2k=3840x1776 default, max=4096x1888):
    e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --quality balanced
 
-   # Untethered 5 GHz Wi-Fi 2K-Eye Mode (16.0 Mbps default, HMAC-SHA256 authenticated on both pose & video ports):
+   # Untethered 5 GHz Wi-Fi 2K-Eye Mode (30 Mbps starting rate, adaptive up to the configured ceiling):
    e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --wifi --quality 2k
    # Optional: --pin XXXX-XXXX (set custom Pair Code) or --new-pair (rotate Pair Code)
 
@@ -55,9 +63,9 @@ See:
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --mode mtp --fps 60
      e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --sharpen 0.45
      ```
-   - **Thermal Logger (`nvidia-smi` + ADB):**
+   - **Short thermal smoke log (`nvidia-smi` + ADB, 90 seconds):**
      ```powershell
-     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\thermal_profile.py --with-server --fps 60 --duration 1200 --label comfort_60hz --out e:\time-pass\t-8-VR\comfort_60hz.csv
+     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\thermal_profile.py --with-server --fps 60 --duration 90 --label comfort_60hz_smoke --out e:\time-pass\t-8-VR\comfort_60hz_smoke.csv
      ```
 
    Live PC Console Keys:

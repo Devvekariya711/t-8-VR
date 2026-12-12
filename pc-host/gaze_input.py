@@ -329,6 +329,10 @@ class GazeMouseController:
 
     def _target_pixel(self, hit: GazeHit | None = None) -> tuple[int, int]:
         g = hit or self.last_hit
+        rect = getattr(self, "target_rect", None)
+        if rect is not None:
+            x, y, width, height = rect
+            return (x + int(g.u * max(1, width-1)), y + int(g.v * max(1, height-1)))
         sw, sh = self.backend.get_screen_size()
         px = max(0, min(sw - 1, int(round(g.u * max(1, sw - 1)))))
         py = max(0, min(sh - 1, int(round(g.v * max(1, sh - 1)))))
@@ -336,6 +340,9 @@ class GazeMouseController:
 
     def perform_click(self, button: str = "left") -> bool:
         if not self.enabled or not self.last_hit.hit:
+            return False
+        focus = getattr(self, "window_focus", None)
+        if focus is not None and not focus():
             return False
         self.wake()
         px, py = self._target_pixel()

@@ -28,6 +28,10 @@ steamvr-driver/t8vr/bin/
 
 # Scratch / OS / local pairing secrets
 pc-host/wifi_pair.json
+pc-host/menu.json
+pc-host/.menu-cache/
+pc-host/window-layout.json
+pc-host/native/build/
 Thumbs.db
 .DS_Store
 scratch_*.csv

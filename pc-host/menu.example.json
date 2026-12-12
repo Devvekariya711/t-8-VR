@@ -1,0 +1,10 @@
+{
+  "mediaFolder": "",
+  "galleryFolders": [],
+  "skybox": "",
+  "excludeApps": [],
+  "quality": {
+    "maximumMbps": 80,
+    "targets": {"desktop": 80, "media": 80, "windows": 80, "scene": 80}
+  }
+}

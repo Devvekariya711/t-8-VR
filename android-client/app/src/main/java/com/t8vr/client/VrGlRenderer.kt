@@ -9,6 +9,7 @@ import android.opengl.Matrix
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import com.t8vr.client.menu.render.MenuRenderer
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -49,6 +50,7 @@ class VrGlRenderer(
 
     val keyboardOverlay = VrKeyboardOverlay()
     val spatialOverlay = SpatialSystemOverlay()
+    @Volatile var menuRenderer: MenuRenderer? = null
     var onKeyboardOutcome: ((VrKeyboardOverlay.KeyOutcome) -> Unit)? = null
     var onSpatialAction: ((SpatialSystemOverlay.Action) -> Unit)? = null
     private val kbAnchorPose = floatArrayOf(1f, 0f, 0f, 0f)
@@ -201,6 +203,8 @@ class VrGlRenderer(
         uUiAlphaLoc = GLES30.glGetUniformLocation(program, "u_ui_alpha")
         uUiParentDimLoc = GLES30.glGetUniformLocation(program, "u_ui_parent_dim")
 
+        menuRenderer?.initGl()
+
         videoSurface?.release()
         val surf = Surface(st)
         videoSurface = surf
@@ -221,6 +225,9 @@ class VrGlRenderer(
     fun anchorSpatialUi() {
         uiAnchorPending = true
     }
+
+    fun spatialAnchorQuaternion(): FloatArray =
+        menuRenderer?.panelSpace?.anchorArray() ?: uiAnchorPose.copyOf()
 
     fun triggerSpatialHover(nowMs: Long = SystemClock.uptimeMillis()): SpatialSystemOverlay.Action? {
         return spatialOverlay.onPointerUp(nowMs)
@@ -285,7 +292,8 @@ class VrGlRenderer(
                 deltaRot,
             )
         } else {
-            if (keyboardOverlay.visible || spatialOverlay.isVisibleInGl) {
+            val mr = menuRenderer
+            if (keyboardOverlay.visible || (mr != null && mr.hasAnyVisibleOutput) || (mr == null && spatialOverlay.isVisibleInGl)) {
                 imuTracker.getLatestPose(nowPose)
             }
             deltaRot[0] = 1f; deltaRot[1] = 0f; deltaRot[2] = 0f
@@ -294,6 +302,12 @@ class VrGlRenderer(
         }
 
         val nowMs = SystemClock.uptimeMillis()
+        val mr = menuRenderer
+        if (mr != null) {
+            // Effective screen angular pixel density at center under lens zoom
+            mr.updatePxPerDeg(((viewH / viewFovDeg) * 0.80f * (zoom / 0.87f)).coerceIn(6.5f, 14.0f))
+            mr.update(nowPose, nowMs)
+        }
         val kbVis = keyboardOverlay.visible
         var kbAimU = 0.5f
         var kbAimV = 0.5f
@@ -327,8 +341,8 @@ class VrGlRenderer(
             }
         }
 
-        val uiVis = spatialOverlay.isVisibleInGl
-        val uiInteractive = spatialOverlay.isInteractive
+        val uiVis = if (mr != null) false else spatialOverlay.isVisibleInGl
+        val uiInteractive = if (mr != null) false else spatialOverlay.isInteractive
         var uiAimU = 0.5f
         var uiAimV = 0.5f
         var uiDwellProg = 0f
@@ -380,13 +394,13 @@ class VrGlRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES30.glUniform1i(uTexLoc, 0)
-        // Always bind u_kb_tex (unit 1) and u_ui_tex (unit 2) so sampler2D never collides with samplerExternalOES (unit 0).
+        // Always bind u_kb_tex (unit 1) and u_ui_tex (unit 6) so sampler2D never collides with samplerExternalOES (unit 0) or Menu units (2..5).
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, kbTexId)
         GLES30.glUniform1i(uKbTexLoc, 1)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE6)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uiTexId)
-        GLES30.glUniform1i(uUiTexLoc, 2)
+        GLES30.glUniform1i(uUiTexLoc, 6)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
         GLES30.glUniform1i(uAtwEnabledLoc, if (atwEnabled) 1 else 0)
@@ -432,9 +446,9 @@ class VrGlRenderer(
         if (uiVis) {
             val uiAlpha = spatialOverlay.panelAlpha
             val parentDim = if (uiInteractive) (1.0f - 0.35f * spatialOverlay.panelAlpha) else 1.0f
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE6)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uiTexId)
-            GLES30.glUniform1i(uUiTexLoc, 2)
+            GLES30.glUniform1i(uUiTexLoc, 6)
             GLES30.glUniformMatrix3fv(uUiRelRotLoc, 1, false, uiRelRot, 0)
             GLES30.glUniform2f(uUiAimLoc, uiAimU, uiAimV)
             GLES30.glUniform1f(uUiDwellLoc, uiDwellProg)
@@ -442,7 +456,8 @@ class VrGlRenderer(
             GLES30.glUniform1f(uUiAlphaLoc, uiAlpha)
             GLES30.glUniform1f(uUiParentDimLoc, parentDim)
         } else {
-            GLES30.glUniform1f(uUiParentDimLoc, 1.0f)
+            val menuDim = if (mr != null && mr.isInteractive) 0.78f else 1.0f
+            GLES30.glUniform1f(uUiParentDimLoc, menuDim)
         }
 
         quadBuf.position(0)
@@ -463,6 +478,20 @@ class VrGlRenderer(
 
         GLES30.glDisableVertexAttribArray(0)
         GLES30.glDisableVertexAttribArray(1)
+
+        if (mr != null && mr.prepareFrame()) {
+            GLES30.glViewport(0, 0, halfW, viewH)
+            mr.drawEye(
+                0, tanViewX, tanViewY, k1, k2, zoom, centerShiftNdc,
+                eyeAspect, lensWarpEnabled, softDim, colorBlindMode,
+            )
+            GLES30.glViewport(halfW, 0, viewW - halfW, viewH)
+            mr.drawEye(
+                1, tanViewX, tanViewY, k1, k2, zoom, centerShiftNdc,
+                eyeAspect, lensWarpEnabled, softDim, colorBlindMode,
+            )
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        }
 
         if (!loggedGlError) {
             val err = GLES30.glGetError()

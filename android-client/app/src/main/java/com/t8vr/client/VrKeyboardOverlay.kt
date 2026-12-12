@@ -35,6 +35,7 @@ class VrKeyboardOverlay {
     sealed class KeyOutcome {
         data class Text(val text: String) : KeyOutcome()
         data class VirtualKey(val vkCode: Int, val previewLabel: String) : KeyOutcome()
+        data class SearchSubmit(val query: String) : KeyOutcome()
         data object Dictate : KeyOutcome()
         data object OpenMenu : KeyOutcome()
         data object Close : KeyOutcome()
@@ -55,6 +56,8 @@ class VrKeyboardOverlay {
 
     @Volatile var visible = false
     @Volatile var dwellEnabled = true
+    @Volatile var searchMode: Boolean = false
+        private set
     private var shiftOn = false
     private var hoveredId: String? = null
     private var hoverStartMs = 0L
@@ -227,6 +230,24 @@ class VrKeyboardOverlay {
         dirty = true
     }
 
+    fun setSearchMode(enabled: Boolean, initialQuery: String = "") {
+        searchMode = enabled
+        previewBuf.clear()
+        if (enabled && initialQuery.isNotEmpty()) {
+            previewBuf.append(initialQuery.take(120))
+        }
+        dirty = true
+    }
+
+    fun backspaceLocal() {
+        if (previewBuf.isNotEmpty()) {
+            previewBuf.deleteCharAt(previewBuf.length - 1)
+            dirty = true
+        }
+    }
+
+    fun currentPreviewText(): String = previewBuf.toString()
+
     /**
      * Update head aim `(aimU, aimV)` in `[0, 1]^2` relative to the keyboard quad.
      * Returns `(dwellProgress01, triggeredOutcomeOrNull)`.
@@ -308,6 +329,9 @@ class VrKeyboardOverlay {
                 return KeyOutcome.VirtualKey(VK_BACK, "BKSP")
             }
             "ENTER" -> {
+                if (searchMode) {
+                    return KeyOutcome.SearchSubmit(previewBuf.toString())
+                }
                 previewBuf.clear()
                 return KeyOutcome.VirtualKey(VK_RETURN, "ENTER")
             }
@@ -337,9 +361,10 @@ class VrKeyboardOverlay {
     }
 
     private fun appendPreview(s: String) {
+        val maxLen = if (searchMode) 120 else 34
         previewBuf.append(s)
-        if (previewBuf.length > 34) {
-            previewBuf.delete(0, previewBuf.length - 34)
+        if (previewBuf.length > maxLen) {
+            previewBuf.delete(0, previewBuf.length - maxLen)
         }
     }
 
@@ -353,52 +378,73 @@ class VrKeyboardOverlay {
 
         bitmap.eraseColor(Color.TRANSPARENT)
         val panelRect = RectF(2f, 2f, WIDTH - 2f, HEIGHT - 2f)
-        bgPaint.color = 0xE80D1622.toInt()
-        canvas.drawRoundRect(panelRect, 18f, 18f, bgPaint)
-        borderPaint.color = 0xFF2FA4C8.toInt()
-        canvas.drawRoundRect(panelRect, 18f, 18f, borderPaint)
+        // Match Section 5 fake-glass base rgb(18,20,26) at ~85% + vertical ramp + top-left rim + 1px top spec
+        bgPaint.color = 0xDA12141A.toInt()
+        canvas.drawRoundRect(panelRect, 26f, 26f, bgPaint)
+        bgPaint.color = 0x0AFFFFFF
+        canvas.drawRoundRect(RectF(2f, 2f, WIDTH - 2f, HEIGHT * 0.45f), 26f, 26f, bgPaint)
+        borderPaint.color = 0x38FFFFFF
+        borderPaint.strokeWidth = 3f
+        canvas.drawRoundRect(panelRect, 26f, 26f, borderPaint)
+        borderPaint.color = 0x33FFFFFF
+        borderPaint.strokeWidth = 1f
+        canvas.drawLine(28f, 4f, WIDTH - 28f, 4f, borderPaint)
 
-        // Typed preview bar in header
+        // Typed preview bar in header (darker section glass)
         val prevRect = RectF(282f, 14f, WIDTH - 268f, 62f)
-        bgPaint.color = 0xFF091018.toInt()
-        canvas.drawRoundRect(prevRect, 10f, 10f, bgPaint)
-        borderPaint.color = 0xFF284660.toInt()
-        canvas.drawRoundRect(prevRect, 10f, 10f, borderPaint)
-        val prevTxt = if (previewBuf.isEmpty()) "Gaze or Tap JioDive to type..." else "> ${previewBuf}_"
-        previewPaint.color = if (previewBuf.isEmpty()) 0xFF6B8DAA.toInt() else 0xFFCCF2FF.toInt()
+        bgPaint.color = 0xE60B0D12.toInt()
+        canvas.drawRoundRect(prevRect, 14f, 14f, bgPaint)
+        borderPaint.color = 0x2EFFFFFF
+        borderPaint.strokeWidth = 1.5f
+        canvas.drawRoundRect(prevRect, 14f, 14f, borderPaint)
+        val shown = if (previewBuf.length > 26) "…" + previewBuf.substring(previewBuf.length - 25) else previewBuf.toString()
+        val prevTxt = when {
+            searchMode && previewBuf.isEmpty() -> "Search: (type to search)"
+            searchMode -> "Search: ${shown}_"
+            previewBuf.isEmpty() -> "Gaze or Tap JioDive to type..."
+            else -> "> ${shown}_"
+        }
+        previewPaint.color = if (previewBuf.isEmpty()) 0x80FFFFFF.toInt() else 0xFFFFFFFF.toInt()
         canvas.drawText(prevTxt, prevRect.left + 14f, prevRect.centerY() + 8f, previewPaint)
 
         for (k in keys) {
             val isHover = (k.id == hoveredId)
             val isFlash = (k.id == lastTriggerId)
             val base = k.id.substringAfter(':', k.id)
+            val isSelectedShift = (base == "SHIFT" && shiftOn)
 
-            var fill = k.bgColor
-            if (base == "SHIFT" && shiftOn) fill = 0xFF196E94.toInt()
-            if (isHover) fill = 0xFF225C7D.toInt()
-            if (isFlash) fill = 0xFF22A06B.toInt()
+            var fill = if (k.accent) 0xE61F4D66.toInt() else 0xDE2B2E35.toInt()
+            if (base == "CLOSE") fill = 0xDE66262B.toInt()
+            if (isSelectedShift) fill = 0xF5F4F8FC.toInt()
+            if (isHover && !isSelectedShift) fill = 0xEB3B4654.toInt()
+            if (isFlash) fill = 0xF02AA16C.toInt()
 
             bgPaint.color = fill
-            canvas.drawRoundRect(k.rect, 9f, 9f, bgPaint)
+            canvas.drawRoundRect(k.rect, 14f, 14f, bgPaint)
 
             borderPaint.color = when {
                 isFlash -> 0xFF8CFFCE.toInt()
-                isHover -> 0xFF4BE3FF.toInt()
-                k.accent -> 0xFF3E9AB8.toInt()
-                else -> 0xFF2B4359.toInt()
+                isHover -> 0xFF5CE1FF.toInt()
+                k.accent -> 0x55FFFFFF
+                else -> 0x38FFFFFF
             }
             borderPaint.strokeWidth = if (isHover || isFlash) 3f else 1.5f
-            canvas.drawRoundRect(k.rect, 9f, 9f, borderPaint)
+            canvas.drawRoundRect(k.rect, 14f, 14f, borderPaint)
 
             val label = when (base) {
                 "DWELL" -> if (dwellEnabled) "DWELL:ON" else "DWELL:TAP"
                 "SHIFT" -> if (shiftOn) "SHIFT*" else "SHIFT"
+                "ENTER" -> if (searchMode) "SEARCH" else "ENTER"
                 else -> {
                     val ch = if (shiftOn) shiftChars[k.id] else lowerChars[k.id]
                     ch ?: keyLabels[k.id] ?: base
                 }
             }
-            textPaint.color = if (isHover || isFlash) Color.WHITE else 0xFFE6F3FF.toInt()
+            textPaint.color = when {
+                isSelectedShift && !isFlash -> 0xFF12141A.toInt()
+                isHover || isFlash -> Color.WHITE
+                else -> 0xF0FFFFFF.toInt()
+            }
             textPaint.textSize = when {
                 label.length >= 6 -> 18f
                 label.length >= 3 -> 20f

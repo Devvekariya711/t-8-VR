@@ -36,6 +36,9 @@ in vec3 v_world_normal;
 uniform vec3 u_color;
 uniform int u_is_floor;
 uniform float u_floor_brightness;
+uniform sampler2D u_ambient_tex;
+uniform float u_ambient_strength;
+uniform float u_screen_dist;
 out vec4 frag_color;
 
 void main() {
@@ -58,6 +61,17 @@ void main() {
         if (abs(v_world_pos.z) < 0.04 && dist < 24.0) col = mix(col, vec3(0.95, 0.25, 0.25), 0.8);
         if (abs(v_world_pos.x) < 0.04 && dist < 24.0) col = mix(col, vec3(0.25, 0.90, 0.45), 0.8);
         col *= fade * u_floor_brightness;
+
+        if (u_ambient_strength > 0.001) {
+            vec2 screen_xz = vec2(0.0, -u_screen_dist * 0.72);
+            vec3 amb = max(texture(u_ambient_tex, vec2(0.5)).rgb - vec3(0.08), vec3(0.0)) * 1.15;
+            float d_scr = length(v_world_pos.xz - screen_xz);
+            float fwd_mask = smoothstep(0.6, -1.2, v_world_pos.z);
+            float spill = exp(-d_scr * 0.24) * fwd_mask * u_ambient_strength;
+            float bounce = (u_floor_brightness > 0.001) ? (0.28 + 0.14 * minor_line) : 0.13;
+            col += amb * spill * bounce;
+        }
+
         frag_color = vec4(col, 1.0);
         return;
     }
@@ -261,16 +275,29 @@ uniform float u_arc_rad;
 uniform float u_radius;
 uniform float u_height_m;
 uniform float u_center_y;
+uniform sampler2D u_depth_tex;
+uniform int u_depth_active;
+uniform float u_depth_scale;
+uniform int u_eye_index;
 out vec2 v_tex_uv;
 
 void main() {
     float theta = in_uv.x * u_arc_rad;
+    vec2 tex_uv = vec2(in_uv.x + 0.5, 0.5 - in_uv.y);
+    float r_disp = u_radius;
+    vec3 tangent_shift = vec3(0.0);
+    if (u_depth_active == 1) {
+        float depth = texture(u_depth_tex, tex_uv).r;
+        r_disp = max(0.3, u_radius - depth * u_depth_scale);
+        float eye_shift = (u_eye_index == 0 ? 1.0 : -1.0) * depth * 0.008;
+        tangent_shift = vec3(eye_shift * cos(theta), 0.0, eye_shift * sin(theta));
+    }
     vec3 wp = vec3(
-        u_radius * sin(theta),
+        r_disp * sin(theta),
         u_center_y + in_uv.y * u_height_m,
-        -u_radius * cos(theta)
-    );
-    v_tex_uv = vec2(in_uv.x + 0.5, 0.5 - in_uv.y);
+        -r_disp * cos(theta)
+    ) + tangent_shift;
+    v_tex_uv = tex_uv;
     gl_Position = u_vp * vec4(wp, 1.0);
 }
 """
@@ -331,6 +358,115 @@ void main() {
 }
 """
 
+WINDOW_VERT = """
+#version 330 core
+in vec2 in_uv;  // [-0.5 .. +0.5] across panel
+uniform mat4 u_vp;
+uniform float u_arc_rad;
+uniform float u_radius;
+uniform float u_height_m;
+uniform float u_center_y;
+uniform float u_yaw;
+uniform int u_flat;
+out vec2 v_panel_uv;
+out vec2 v_tex_uv;
+
+void main() {
+    const float PAD = 0.045;
+    vec2 p_uv = in_uv * (1.0 + 2.0 * PAD);
+    float theta = p_uv.x * u_arc_rad;
+    vec3 wp = (u_flat == 1)
+        ? vec3(u_radius * theta, u_center_y + p_uv.y * u_height_m, -u_radius)
+        : vec3(u_radius * sin(theta), u_center_y + p_uv.y * u_height_m, -u_radius * cos(theta));
+    float c = cos(u_yaw);
+    float s = sin(u_yaw);
+    wp.xz = mat2(c, s, -s, c) * wp.xz;
+    vec2 uv = vec2(p_uv.x + 0.5, 0.5 - p_uv.y);
+    v_panel_uv = uv;
+    v_tex_uv = uv;
+    gl_Position = u_vp * vec4(wp, 1.0);
+}
+"""
+
+WINDOW_FRAG = "#version 330 core\n" + COMMON_SAMPLE_GLSL + """
+uniform vec2 u_gaze_uv;
+uniform float u_gaze_active;
+uniform float u_sharpen;
+uniform vec4 u_atlas;
+uniform int u_pass;
+in vec2 v_panel_uv;
+in vec2 v_tex_uv;
+out vec4 frag_color;
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+void main() {
+    vec2 p = v_panel_uv - 0.5;
+    const float radius = 0.024;
+    float d = sdRoundBox(p, vec2(0.5), radius);
+
+    if (u_pass == 0) {
+        vec2 sp = p - vec2(0.0, 0.010);
+        float sd = sdRoundBox(sp, vec2(0.5), radius);
+        float shadow = exp(-max(sd, 0.0) * 65.0) * 0.50;
+        float quadEdge = max(abs(p.x) - 0.5, abs(p.y) - 0.5);
+        shadow *= 1.0 - smoothstep(0.032, 0.045, quadEdge);
+        if (shadow < 0.002) discard;
+        frag_color = vec4(0.0, 0.0, 0.0, shadow);
+        return;
+    }
+
+    float px = max(length(vec2(dFdx(d), dFdy(d))), 1e-4);
+    float aa = px;
+    if (d > aa) discard;
+
+    vec2 ts = (u_tex_mode == 1) ? vec2(textureSize(u_y_tex, 0)) : vec2(textureSize(u_src_tex, 0));
+    vec2 halfTexel = 0.5 / max(ts, vec2(1.0));
+    vec2 lo = u_atlas.xy + halfTexel;
+    vec2 hi = u_atlas.xy + u_atlas.zw - halfTexel;
+    vec2 uv = clamp(u_atlas.xy + v_tex_uv * u_atlas.zw, lo, hi);
+
+    vec3 rgb = sample_media_rgb(uv);
+    if (u_sharpen > 0.01) {
+        vec2 step_uv = 1.0 / max(ts, vec2(320.0, 180.0));
+        vec3 n = sample_media_rgb(clamp(uv + vec2(0.0, step_uv.y), lo, hi));
+        vec3 s = sample_media_rgb(clamp(uv - vec2(0.0, step_uv.y), lo, hi));
+        vec3 e = sample_media_rgb(clamp(uv + vec2(step_uv.x, 0.0), lo, hi));
+        vec3 w = sample_media_rgb(clamp(uv - vec2(step_uv.x, 0.0), lo, hi));
+        vec3 mn = min(rgb, min(min(n, s), min(e, w)));
+        vec3 mx = max(rgb, max(max(n, s), max(e, w)));
+        vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(0.0001)), 0.0, 1.0);
+        float wt = -u_sharpen * 0.14 * sqrt((amp.r + amp.g * 2.0 + amp.b) * 0.25);
+        rgb = clamp((rgb + wt * (n + s + e + w)) / (1.0 + 4.0 * wt), 0.0, 1.0);
+    }
+
+    if (u_gaze_active > 0.01) {
+        vec2 gd = (v_tex_uv - u_gaze_uv) * vec2(1.777, 1.0);
+        float gdist = length(gd);
+        float ring = smoothstep(0.012, 0.009, gdist) * smoothstep(0.005, 0.007, gdist);
+        float dot_c = smoothstep(0.0045, 0.002, gdist);
+        float ga = clamp(u_gaze_active, 0.0, 1.0);
+        rgb = mix(rgb, vec3(0.15, 0.92, 1.0), ring * 0.9 * ga);
+        rgb = mix(rgb, vec3(1.0), dot_c * 0.95 * ga);
+    }
+
+    float bezelWidth = 1.5 * px;
+    float bezelMask = smoothstep(-bezelWidth - aa, -bezelWidth + aa * 0.5, d);
+    float topLeft = clamp(0.5 - (p.x + p.y) * 0.7, 0.0, 1.0);
+    vec3 bezelCol = mix(vec3(0.22, 0.27, 0.34), vec3(0.75, 0.85, 0.95), topLeft);
+    if (u_gaze_active > 0.5) {
+        bezelCol = vec3(0.36, 0.88, 1.0);
+    }
+    rgb = mix(rgb, bezelCol, bezelMask);
+
+    float edgeAlpha = 1.0 - smoothstep(-aa, aa, d);
+    frag_color = vec4(rgb, edgeAlpha);
+}
+"""
+
 SPHERE_VERT = """
 #version 330 core
 const vec2 POS[3] = vec2[](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
@@ -380,6 +516,111 @@ void main() {
         v_eye = (float(u_eye_index) + v_eye) * 0.5;
     }
     frag_color = vec4(sample_media_rgb(vec2(u, v_eye)), 1.0);
+}
+"""
+
+SKYBOX_VERT = """
+#version 330 core
+const vec2 POS[3] = vec2[](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+out vec2 v_ndc;
+void main() {
+    v_ndc = POS[gl_VertexID];
+    gl_Position = vec4(v_ndc, 0.0, 1.0);
+}
+"""
+
+SKYBOX_FRAG = """
+#version 330 core
+uniform mat3 u_head_rot;
+uniform vec2 u_tan_half;
+uniform sampler2D u_skybox_tex;
+uniform float u_sky_gain;
+uniform sampler2D u_ambient_tex;
+uniform float u_ambient_strength;
+uniform float u_eff_immersion;
+in vec2 v_ndc;
+out vec4 frag_color;
+
+const float PI = 3.14159265359;
+
+void main() {
+    vec3 local_dir = normalize(vec3(v_ndc.x * u_tan_half.x, v_ndc.y * u_tan_half.y, -1.0));
+    vec3 dir = normalize(u_head_rot * local_dir);
+    vec3 col = vec3(0.0);
+    if (u_sky_gain > 0.001) {
+        float lon = atan(dir.x, -dir.z);
+        float lat = asin(clamp(dir.y, -1.0, 1.0));
+        vec2 uv = vec2(lon / (2.0 * PI) + 0.5, 0.5 - lat / PI);
+        col = texture(u_skybox_tex, uv).rgb * u_sky_gain;
+    }
+    if (u_ambient_strength > 0.001) {
+        float fwd_dot = max(dot(dir, vec3(0.0, 0.0, -1.0)), 0.0);
+        if (fwd_dot > 0.0) {
+            vec3 amb = max(texture(u_ambient_tex, vec2(0.5)).rgb - vec3(0.08), vec3(0.0)) * 1.15;
+            float cone = fwd_dot * fwd_dot * fwd_dot;
+            col += amb * cone * (1.0 - u_eff_immersion * 0.75) * u_ambient_strength * 0.18;
+        }
+    }
+    frag_color = vec4(col, 1.0);
+}
+"""
+
+AMBIENT_SAMPLE_FRAG = "#version 330 core\n" + COMMON_SAMPLE_GLSL + """
+uniform int u_stereo_mode;
+uniform int u_is_windows;
+uniform vec3 u_slot_mask;
+in vec2 v_ndc;
+out vec4 frag_color;
+
+void main() {
+    vec2 uv = v_ndc * 0.5 + 0.5;
+    if (u_is_windows == 1) {
+        vec3 acc = vec3(0.0);
+        float cnt = 0.0;
+        vec2 origins[3] = vec2[](vec2(0.0, 0.0), vec2(0.5, 0.0), vec2(0.0, 0.5));
+        for (int i = 0; i < 3; ++i) {
+            if (u_slot_mask[i] > 0.5) {
+                vec2 q_uv = origins[i] + (0.06 + uv * 0.88) * 0.5;
+                acc += sample_media_rgb(q_uv);
+                cnt += 1.0;
+            }
+        }
+        frag_color = vec4(cnt > 0.5 ? acc / cnt : vec3(0.0), 1.0);
+        return;
+    }
+    vec2 suv = 0.04 + uv * 0.92;
+    if (u_stereo_mode == 1) {
+        suv.x *= 0.5;
+    } else if (u_stereo_mode == 2) {
+        suv.y *= 0.5;
+    }
+    frag_color = vec4(sample_media_rgb(suv), 1.0);
+}
+"""
+
+AMBIENT_EMA_FRAG = """
+#version 330 core
+uniform sampler2D u_cur_amb;
+uniform sampler2D u_prev_amb;
+uniform float u_amb_alpha;
+in vec2 v_ndc;
+out vec4 frag_color;
+
+void main() {
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int iy = 0; iy < 8; ++iy) {
+        for (int ix = 0; ix < 8; ++ix) {
+            vec2 uv = (vec2(float(ix), float(iy)) + 0.5) / 8.0;
+            float edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5)) * 2.0;
+            float w = 0.75 + 0.75 * edge;
+            acc += texture(u_cur_amb, uv).rgb * w;
+            wsum += w;
+        }
+    }
+    vec3 cur = acc / max(wsum, 0.001);
+    vec3 prev = texture(u_prev_amb, vec2(0.5)).rgb;
+    frag_color = vec4(mix(prev, cur, u_amb_alpha), 1.0);
 }
 """
 
@@ -496,6 +737,23 @@ def _curved_panel_uv_mesh(segs: int = 48) -> np.ndarray:
     return np.array(verts, dtype=np.float32)
 
 
+def _curved_panel_grid_mesh(segs_x: int = 32, segs_y: int = 18) -> np.ndarray:
+    """Return subdivided grid triangle vertices in `(u, v)` in `[-0.5, 0.5]^2` for 2.5D depth displacement."""
+    verts: list[float] = []
+    for iy in range(segs_y):
+        v0 = -0.5 + iy / float(segs_y)
+        v1 = -0.5 + (iy + 1) / float(segs_y)
+        for ix in range(segs_x):
+            u0 = -0.5 + ix / float(segs_x)
+            u1 = -0.5 + (ix + 1) / float(segs_x)
+            for u, v in (
+                (u0, v0), (u1, v0), (u1, v1),
+                (u0, v0), (u1, v1), (u0, v1),
+            ):
+                verts.extend((u, v))
+    return np.array(verts, dtype=np.float32)
+
+
 def _floor_mesh() -> np.ndarray:
     s = 40.0
     pts = [(-s, 0.0, -s), (-s, 0.0, s), (s, 0.0, s), (-s, 0.0, -s), (s, 0.0, s), (s, 0.0, -s)]
@@ -503,6 +761,20 @@ def _floor_mesh() -> np.ndarray:
     for x, y, z in pts:
         verts.extend((x, y, z, 0.0, 1.0, 0.0))
     return np.array(verts, dtype=np.float32)
+
+
+def sample_luma_01(y_buf: bytes | bytearray | memoryview | np.ndarray | None) -> float:
+    """Compute strided average scene luminance in [0.0, 1.0] from TV-range [16..235] NV12 Y plane."""
+    if y_buf is None:
+        return 0.0
+    if isinstance(y_buf, np.ndarray):
+        flat = y_buf.ravel()
+    else:
+        flat = np.frombuffer(y_buf, dtype=np.uint8)
+    if flat.size == 0:
+        return 0.0
+    avg_y = float(flat[::4099].mean())
+    return max(0.0, min(1.0, (avg_y - 16.0) / 219.0))
 
 
 class StereoTestRenderer:
@@ -532,6 +804,20 @@ class StereoTestRenderer:
         self.gaze_uv = (0.5, 0.5)
         self.gaze_active: float | bool = 0.0
         self.theater_mode = False
+        self.environment = "studio"
+        self.immersion = 0.0
+        self.ambient_lighting = True
+        self.ambient_intensity = 0.35
+        self.depth_card_active = False
+        self.depth_scale = 0.18
+        self.menu_blur = False
+        self.menu_anchor = (1., 0., 0., 0.)
+        self.menu_rect: tuple[float, float, float, float] = (68.0, 42.0, -4.0, 3.2)
+        self.window_slots = []
+        self.window_sizes = (0, 0, 0, 0, 0, 0)
+        self.window_hover = (-1, .5, .5)
+        self._blur_resources = None
+        self._blur_last = -1.
         self.pc_sharpen = 0.0
         self.sub_active = False
         self._sub_tex_w = 0
@@ -541,14 +827,27 @@ class StereoTestRenderer:
         self._peek_tex_h = 0
         self.boundary_warn = 0.0
         self._media_is_yuv = False
-        self._media_tex_w = 0
-        self._media_tex_h = 0
+        self._media_bgra_w = 0
+        self._media_bgra_h = 0
+        self._media_yuv_w = 0
+        self._media_yuv_h = 0
         self._media_swizzle = "BGRA"
         self._mtp_frame_id = 0
         self.proj = _perspective_mat4(fov_y_deg, self.eye_w / float(height), 0.1, 100.0)
 
         self.ctx = moderngl.create_standalone_context()
         self.gl_renderer = self.ctx.info.get("GL_RENDERER", "Unknown")
+        self.max_tex_size = int(self.ctx.info.get("GL_MAX_TEXTURE_SIZE", 16384))
+
+        # Permanent 1x1 black/zero fallback textures for unused dedicated texture units
+        self._fallback_black_tex = self.ctx.texture((1, 1), 4, data=b"\x00\x00\x00\xff")
+        self._fallback_black_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self._fallback_black_tex.repeat_x = False
+        self._fallback_black_tex.repeat_y = False
+        self._fallback_depth_tex = self.ctx.texture((1, 1), 1, data=b"\x00")
+        self._fallback_depth_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self._fallback_depth_tex.repeat_x = False
+        self._fallback_depth_tex.repeat_y = False
 
         # Main stereo color + depth FBO
         self.color_tex = self.ctx.texture((width, height), 4)
@@ -562,12 +861,38 @@ class StereoTestRenderer:
         self.uv_tex = self.ctx.texture((width // 2, height // 2), 2)
         self.uv_fbo = self.ctx.framebuffer([self.uv_tex])
 
+        # Theater dynamic ambient lighting GPU downsample + temporal EMA FBOs (zero readback)
+        self._amb_8x8_tex = self.ctx.texture((8, 8), 4)
+        self._amb_8x8_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+        self._amb_8x8_tex.repeat_x = False
+        self._amb_8x8_tex.repeat_y = False
+        self._amb_8x8_fbo = self.ctx.framebuffer([self._amb_8x8_tex])
+        self._amb_hist_a = self.ctx.texture((1, 1), 4, data=b"\x00\x00\x00\xff")
+        self._amb_hist_b = self.ctx.texture((1, 1), 4, data=b"\x00\x00\x00\xff")
+        for t in (self._amb_hist_a, self._amb_hist_b):
+            t.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            t.repeat_x = False
+            t.repeat_y = False
+        self._amb_hist_texs = (self._amb_hist_a, self._amb_hist_b)
+        self._amb_hist_fbos = (
+            self.ctx.framebuffer([self._amb_hist_a]),
+            self.ctx.framebuffer([self._amb_hist_b]),
+        )
+        self._amb_hist_idx = 0
+        self._amb_last_t: float | None = None
+        self._amb_has_history = False
+        self._amb_active_strength = 0.0
+
         self.scene_prog = self.ctx.program(vertex_shader=SCENE_VERT, fragment_shader=SCENE_FRAG)
         self.y_prog = self.ctx.program(vertex_shader=NV12_VERT, fragment_shader=Y_FRAG)
         self.uv_prog = self.ctx.program(vertex_shader=NV12_VERT, fragment_shader=UV_FRAG)
         self.grid_prog = self.ctx.program(vertex_shader=GRID_VERT, fragment_shader=GRID_FRAG)
         self.cinema_prog = self.ctx.program(vertex_shader=CINEMA_VERT, fragment_shader=CINEMA_FRAG)
+        self.window_prog = self.ctx.program(vertex_shader=WINDOW_VERT, fragment_shader=WINDOW_FRAG)
         self.sphere_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=SPHERE_FRAG)
+        self.skybox_prog = self.ctx.program(vertex_shader=SKYBOX_VERT, fragment_shader=SKYBOX_FRAG)
+        self.amb_sample_prog = self.ctx.program(vertex_shader=GRID_VERT, fragment_shader=AMBIENT_SAMPLE_FRAG)
+        self.amb_ema_prog = self.ctx.program(vertex_shader=GRID_VERT, fragment_shader=AMBIENT_EMA_FRAG)
         self.mtp_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=MTP_FRAG)
         self.sub_prog = self.ctx.program(vertex_shader=SUB_VERT, fragment_shader=SUB_FRAG)
         self.overlay_prog = self.ctx.program(vertex_shader=SPHERE_VERT, fragment_shader=OVERLAY_FRAG)
@@ -575,24 +900,38 @@ class StereoTestRenderer:
         cube_vbo = self.ctx.buffer(_cube_mesh().tobytes())
         floor_vbo = self.ctx.buffer(_floor_mesh().tobytes())
         panel_vbo = self.ctx.buffer(_curved_panel_uv_mesh().tobytes())
+        depth_panel_vbo = self.ctx.buffer(_curved_panel_grid_mesh(32, 18).tobytes())
         self.cube_vao = self.ctx.vertex_array(self.scene_prog, [(cube_vbo, "3f 3f", "in_pos", "in_normal")])
         self.floor_vao = self.ctx.vertex_array(self.scene_prog, [(floor_vbo, "3f 3f", "in_pos", "in_normal")])
         self.panel_vao = self.ctx.vertex_array(self.cinema_prog, [(panel_vbo, "2f", "in_uv")])
+        self.depth_panel_vao = self.ctx.vertex_array(self.cinema_prog, [(depth_panel_vbo, "2f", "in_uv")])
+        self.window_vao = self.ctx.vertex_array(self.window_prog, [(panel_vbo, "2f", "in_uv")])
         self.quad_y_vao = self.ctx.vertex_array(self.y_prog, [])
         self.quad_uv_vao = self.ctx.vertex_array(self.uv_prog, [])
         self.quad_grid_vao = self.ctx.vertex_array(self.grid_prog, [])
         self.quad_sphere_vao = self.ctx.vertex_array(self.sphere_prog, [])
+        self.quad_skybox_vao = self.ctx.vertex_array(self.skybox_prog, [])
+        self.quad_amb_sample_vao = self.ctx.vertex_array(self.amb_sample_prog, [])
+        self.quad_amb_ema_vao = self.ctx.vertex_array(self.amb_ema_prog, [])
         self.quad_mtp_vao = self.ctx.vertex_array(self.mtp_prog, [])
         self.quad_sub_vao = self.ctx.vertex_array(self.sub_prog, [])
         self.quad_overlay_vao = self.ctx.vertex_array(self.overlay_prog, [])
 
-        # Lazy-allocated external media/desktop/subtitle/peek GPU textures
+        # Lazy-allocated external media/desktop/subtitle/peek/skybox/depth GPU textures
         self.media_bgra_tex: moderngl.Texture | None = None
         self.media_y_tex: moderngl.Texture | None = None
         self.media_u_tex: moderngl.Texture | None = None
         self.media_v_tex: moderngl.Texture | None = None
         self.sub_rgba_tex: moderngl.Texture | None = None
         self.peek_rgb_tex: moderngl.Texture | None = None
+        self.depth_tex: moderngl.Texture | None = None
+        self._depth_tex_w = 0
+        self._depth_tex_h = 0
+        self._skybox_cache: dict[str, moderngl.Texture] = {}
+        self._skybox_builtin_failed: set[str] = set()
+        self._custom_skybox_tex: moderngl.Texture | None = None
+        self._custom_skybox_w = 0
+        self._custom_skybox_h = 0
 
         # Static room landmarks + cardinal beacons for obvious orientation cues
         self.pillars = []
@@ -606,23 +945,198 @@ class StereoTestRenderer:
             )
             self.pillars.append((math.sin(ang) * r, 1.5, -math.cos(ang) * r, 0.35, 3.0, 0.35, hue))
 
+    def _effective_immersion(self) -> float:
+        if self.theater_mode or self.environment == "cinema":
+            return 1.0
+        return max(0.0, min(1.0, float(self.immersion)))
+
+    def _get_active_skybox_tex(self) -> moderngl.Texture | None:
+        eff_imm = self._effective_immersion()
+        if eff_imm >= 0.999 or self.environment == "cinema":
+            return None
+        target_env = self.environment
+        if target_env == "custom":
+            if self._custom_skybox_tex is not None:
+                return self._custom_skybox_tex
+            target_env = "lounge"
+        if target_env in ("studio", "lounge"):
+            tex = self._skybox_cache.get(target_env)
+            if tex is not None:
+                return tex
+            if target_env not in self._skybox_builtin_failed:
+                try:
+                    from skybox_env import load_builtin_skybox
+
+                    w, h, bgra = load_builtin_skybox(target_env)
+                    self.upload_skybox_bgra(w, h, bgra, env_name=target_env)
+                    return self._skybox_cache.get(target_env)
+                except Exception:
+                    self._skybox_builtin_failed.add(target_env)
+        return None
+
+    def _update_ambient(self, t_sec: float) -> None:
+        has_media = (
+            (self._media_yuv_w > 0 and self.media_y_tex is not None)
+            if self._media_is_yuv
+            else (self._media_bgra_w > 0 and self.media_bgra_tex is not None)
+        )
+        if not self.ambient_lighting or self.content_mode not in ("cinema", "windows") or not has_media:
+            self._amb_active_strength = 0.0
+            self._amb_has_history = False
+            self._amb_last_t = None
+            return
+
+        is_windows = 1 if self.content_mode == "windows" else 0
+        slot_mask = [0.0, 0.0, 0.0]
+        if is_windows:
+            for slot in self.window_slots:
+                i = slot.get("slot", -1)
+                if 0 <= i < 3 and 2 * i + 1 < len(self.window_sizes):
+                    sw, sh = self.window_sizes[2 * i : 2 * i + 2]
+                    if slot.get("id") and sw and sh:
+                        slot_mask[i] = 1.0
+            if sum(slot_mask) < 0.5:
+                self._amb_active_strength = 0.0
+                return
+
+        self._amb_active_strength = float(max(0.0, min(1.0, self.ambient_intensity)))
+        if self._amb_active_strength <= 0.001:
+            return
+
+        self.ctx.disable(moderngl.DEPTH_TEST | moderngl.CULL_FACE | moderngl.BLEND)
+
+        # Pass 1: 8x8 downsample from active media/desktop/windows texture
+        self._amb_8x8_fbo.use()
+        self.ctx.viewport = (0, 0, 8, 8)
+        self._bind_media_textures(self.amb_sample_prog)
+        self.amb_sample_prog["u_stereo_mode"].value = self.cinema_stereo if not is_windows else 0
+        self.amb_sample_prog["u_is_windows"].value = is_windows
+        self.amb_sample_prog["u_slot_mask"].value = tuple(slot_mask)
+        self.quad_amb_sample_vao.render(moderngl.TRIANGLES, vertices=3)
+
+        # Pass 2: 1x1 ping-pong temporal EMA
+        if not self._amb_has_history:
+            alpha = 1.0
+            self._amb_has_history = True
+        else:
+            dt = (t_sec - self._amb_last_t) if (self._amb_last_t is not None and t_sec > self._amb_last_t) else (1.0 / 60.0)
+            alpha = max(0.02, min(0.35, 1.0 - math.exp(-dt * 4.5)))
+        self._amb_last_t = t_sec
+
+        src_idx = self._amb_hist_idx
+        dst_idx = 1 - src_idx
+        self._amb_hist_fbos[dst_idx].use()
+        self.ctx.viewport = (0, 0, 1, 1)
+        self._amb_8x8_tex.use(location=0)
+        self._amb_hist_texs[src_idx].use(location=1)
+        self.amb_ema_prog["u_cur_amb"].value = 0
+        self.amb_ema_prog["u_prev_amb"].value = 1
+        self.amb_ema_prog["u_amb_alpha"].value = float(alpha)
+        self.quad_amb_ema_vao.render(moderngl.TRIANGLES, vertices=3)
+        self._amb_hist_idx = dst_idx
+
+    def _bind_ambient_tex(self, prog: moderngl.Program, strength: float) -> None:
+        tex = self._amb_hist_texs[self._amb_hist_idx] if strength > 0.001 else self._fallback_black_tex
+        tex.use(location=6)
+        prog["u_ambient_tex"].value = 6
+        prog["u_ambient_strength"].value = float(strength)
+
+    def _draw_skybox_for_eye(self, head_rot_bytes: bytes) -> None:
+        eff_imm = self._effective_immersion()
+        sky_gain = 1.0 - eff_imm
+        sky_tex = self._get_active_skybox_tex()
+        amb_strength = self._amb_active_strength if self.content_mode in ("cinema", "windows") else 0.0
+        if (sky_tex is None or sky_gain <= 0.001) and amb_strength <= 0.001:
+            return
+
+        self.ctx.disable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)
+        self.scene_fbo.depth_mask = False
+        try:
+            tan_y = math.tan(math.radians(self.fov_y_deg) * 0.5)
+            tan_x = tan_y * (self.eye_w / float(self.height))
+            tex_to_use = sky_tex if (sky_tex is not None and sky_gain > 0.001) else self._fallback_black_tex
+            tex_to_use.use(location=7)
+            self.skybox_prog["u_skybox_tex"].value = 7
+            self.skybox_prog["u_head_rot"].write(head_rot_bytes)
+            self.skybox_prog["u_tan_half"].value = (tan_x, tan_y)
+            self.skybox_prog["u_sky_gain"].value = float(sky_gain if sky_tex is not None else 0.0)
+            self.skybox_prog["u_eff_immersion"].value = float(eff_imm)
+            self._bind_ambient_tex(self.skybox_prog, amb_strength)
+            self.quad_skybox_vao.render(moderngl.TRIANGLES, vertices=3)
+        finally:
+            self.scene_fbo.depth_mask = True
+            self.ctx.enable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)
+
     def _draw_scene_for_eye(
         self,
         view_col_major: tuple[float, ...],
         t_sec: float,
+        head_rot_bytes: bytes | None = None,
     ) -> None:
+        if head_rot_bytes is not None:
+            self._draw_skybox_for_eye(head_rot_bytes)
+
         view = np.array(view_col_major, dtype=np.float32).reshape((4, 4)).T
         vp = self.proj @ view
+
+        eff_imm = self._effective_immersion()
+        sky_gain = 1.0 - eff_imm
 
         # Floor grid (dimmed in theater cinema mode, pure OLED black in Theater void)
         floor_model = np.eye(4, dtype=np.float32)
         self.scene_prog["u_is_floor"].value = 1
-        self.scene_prog["u_floor_brightness"].value = (
-            1.0 if self.content_mode == "scene" else (0.0 if self.theater_mode else 0.25)
-        )
+        base_floor = 1.0 if self.content_mode == "scene" else 0.25
+        self.scene_prog["u_floor_brightness"].value = base_floor * sky_gain
+        self.scene_prog["u_screen_dist"].value = float(self.screen_distance_m)
+        amb_strength = self._amb_active_strength if self.content_mode in ("cinema", "windows") else 0.0
+        self._bind_ambient_tex(self.scene_prog, amb_strength)
         self.scene_prog["u_model"].write(floor_model.T.tobytes())
         self.scene_prog["u_mvp"].write((vp @ floor_model).T.tobytes())
         self.floor_vao.render(moderngl.TRIANGLES)
+
+        if self.content_mode == "windows":
+            active_slots = []
+            for slot in self.window_slots:
+                i = slot["slot"]
+                if not (0 <= i < 3) or 2 * i + 1 >= len(self.window_sizes):
+                    continue
+                width, height = self.window_sizes[2 * i : 2 * i + 2]
+                if not slot.get("id") or not width or not height:
+                    continue
+                active_slots.append((i, slot, width, height))
+            if not active_slots:
+                return
+
+            p = self.window_prog
+            self._bind_media_textures(p)
+            p["u_vp"].write(vp.T.tobytes())
+            p["u_sharpen"].value = float(max(0.0, min(1.0, self.pc_sharpen)))
+            p["u_radius"].value = 2.2
+            p["u_center_y"].value = 1.65
+            yaws = (-60.0, 0.0, 60.0)
+
+            self.ctx.disable(moderngl.CULL_FACE)
+            self.ctx.enable(moderngl.BLEND)
+            self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA)
+            try:
+                for pass_idx, depth_write in ((0, False), (1, True)):
+                    self.scene_fbo.depth_mask = depth_write
+                    p["u_pass"].value = pass_idx
+                    for i, slot, width, height in active_slots:
+                        arc = math.radians(45.0 * float(slot["scale"]))
+                        p["u_arc_rad"].value = arc
+                        p["u_height_m"].value = arc * 2.2 / (width / float(height))
+                        p["u_yaw"].value = math.radians(yaws[i])
+                        p["u_flat"].value = 0 if slot["curved"] else 1
+                        p["u_atlas"].value = ((i % 2) * 0.5, (i // 2) * 0.5, 0.5, 0.5)
+                        p["u_gaze_uv"].value = tuple(self.window_hover[1:])
+                        p["u_gaze_active"].value = 1.0 if self.window_hover[0] == i else 0.0
+                        self.window_vao.render(moderngl.TRIANGLES)
+            finally:
+                self.scene_fbo.depth_mask = True
+                self.ctx.disable(moderngl.BLEND)
+                self.ctx.enable(moderngl.CULL_FACE)
+            return
 
         if self.content_mode == "cinema":
             self._bind_media_textures(self.cinema_prog)
@@ -647,9 +1161,24 @@ class StereoTestRenderer:
                 self.cinema_prog["u_sub_tex"].value = 4
                 self.cinema_prog["u_sub_active"].value = 1
             else:
+                self._fallback_black_tex.use(location=4)
+                self.cinema_prog["u_sub_tex"].value = 4
                 self.cinema_prog["u_sub_active"].value = 0
+            depth_on = self.depth_card_active and self.cinema_stereo == 0 and self.depth_tex is not None
+            if depth_on and self.depth_tex is not None:
+                self.depth_tex.use(location=8)
+                self.cinema_prog["u_depth_tex"].value = 8
+                self.cinema_prog["u_depth_active"].value = 1
+            else:
+                self._fallback_depth_tex.use(location=8)
+                self.cinema_prog["u_depth_tex"].value = 8
+                self.cinema_prog["u_depth_active"].value = 0
+            self.cinema_prog["u_depth_scale"].value = float(self.depth_scale)
             self.ctx.disable(moderngl.CULL_FACE)
-            self.panel_vao.render(moderngl.TRIANGLES)
+            if depth_on:
+                self.depth_panel_vao.render(moderngl.TRIANGLES)
+            else:
+                self.panel_vao.render(moderngl.TRIANGLES)
             self.ctx.enable(moderngl.CULL_FACE)
             return
 
@@ -701,10 +1230,20 @@ class StereoTestRenderer:
         """Upload top-down BGRA/RGBA image (desktop/cinema/SteamVR) with mipmaps for crisp VR text."""
         self._media_is_yuv = False
         self.src_aspect = width / float(max(1, height))
+        if width > self.max_tex_size or height > self.max_tex_size:
+            scale = min(self.max_tex_size / float(width), self.max_tex_size / float(height))
+            nw = max(2, int(round(width * scale)) & ~1)
+            nh = max(2, int(round(height * scale)) & ~1)
+            arr = np.frombuffer(bgra_bytes, dtype=np.uint8).reshape((height, width, 4))
+            import cv2
+
+            arr = cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA)
+            width, height = nw, nh
+            bgra_bytes = arr.tobytes()
         if (
             self.media_bgra_tex is None
-            or self._media_tex_w != width
-            or self._media_tex_h != height
+            or self._media_bgra_w != width
+            or self._media_bgra_h != height
             or self._media_swizzle != pixel_format
         ):
             if self.media_bgra_tex is not None:
@@ -717,11 +1256,99 @@ class StereoTestRenderer:
                 self.media_bgra_tex.anisotropy = min(16.0, max_aniso)
             self.media_bgra_tex.repeat_x = False
             self.media_bgra_tex.repeat_y = False
-            self._media_tex_w = width
-            self._media_tex_h = height
+            self._media_bgra_w = width
+            self._media_bgra_h = height
             self._media_swizzle = pixel_format
         self.media_bgra_tex.write(bgra_bytes)
         self.media_bgra_tex.build_mipmaps()
+
+    def upload_skybox_bgra(
+        self,
+        width: int,
+        height: int,
+        bgra_bytes: bytes,
+        env_name: str | None = None,
+    ) -> None:
+        """Upload equirectangular BGRA panorama skybox texture with seamless X wrap & mipmaps."""
+        if width <= 0 or height <= 0 or not bgra_bytes:
+            return
+        if width > self.max_tex_size or height > self.max_tex_size:
+            scale = min(self.max_tex_size / float(width), self.max_tex_size / float(height))
+            nw = max(2, int(round(width * scale)) & ~1)
+            nh = max(2, int(round(height * scale)) & ~1)
+            arr = np.frombuffer(bgra_bytes, dtype=np.uint8).reshape((height, width, 4))
+            import cv2
+
+            arr = cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA)
+            width, height = nw, nh
+            bgra_bytes = arr.tobytes()
+        if env_name in ("studio", "lounge"):
+            old = self._skybox_cache.pop(env_name, None)
+            if old is not None:
+                old.release()
+            tex = self.ctx.texture((width, height), 4)
+            tex.swizzle = "BGRA"
+            tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+            max_aniso = float(getattr(self.ctx, "max_anisotropy", 1.0) or 1.0)
+            if max_aniso > 1.0:
+                tex.anisotropy = min(16.0, max_aniso)
+            tex.repeat_x = True
+            tex.repeat_y = False
+            tex.write(bgra_bytes)
+            tex.build_mipmaps()
+            self._skybox_cache[env_name] = tex
+            return
+        if (
+            self._custom_skybox_tex is None
+            or self._custom_skybox_w != width
+            or self._custom_skybox_h != height
+        ):
+            if self._custom_skybox_tex is not None:
+                self._custom_skybox_tex.release()
+            tex = self.ctx.texture((width, height), 4)
+            tex.swizzle = "BGRA"
+            tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+            max_aniso = float(getattr(self.ctx, "max_anisotropy", 1.0) or 1.0)
+            if max_aniso > 1.0:
+                tex.anisotropy = min(16.0, max_aniso)
+            tex.repeat_x = True
+            tex.repeat_y = False
+            self._custom_skybox_tex = tex
+            self._custom_skybox_w = width
+            self._custom_skybox_h = height
+        self._custom_skybox_tex.write(bgra_bytes)
+        self._custom_skybox_tex.build_mipmaps()
+
+    def clear_custom_skybox(self) -> None:
+        if self._custom_skybox_tex is not None:
+            self._custom_skybox_tex.release()
+            self._custom_skybox_tex = None
+        self._custom_skybox_w = 0
+        self._custom_skybox_h = 0
+
+    def upload_depth_map(self, width: int, height: int, gray_bytes: bytes) -> None:
+        """Upload 8-bit grayscale disparity/depth card texture for 2.5D curved flat photo parallax."""
+        if width <= 0 or height <= 0 or not gray_bytes:
+            return
+        if self.depth_tex is None or self._depth_tex_w != width or self._depth_tex_h != height:
+            if self.depth_tex is not None:
+                self.depth_tex.release()
+            self.depth_tex = self.ctx.texture((width, height), 1)
+            self.depth_tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+            self.depth_tex.repeat_x = False
+            self.depth_tex.repeat_y = False
+            self._depth_tex_w = width
+            self._depth_tex_h = height
+        self.depth_tex.write(gray_bytes)
+
+    upload_depth_gray = upload_depth_map
+
+    def clear_depth_map(self) -> None:
+        if self.depth_tex is not None:
+            self.depth_tex.release()
+            self.depth_tex = None
+        self._depth_tex_w = 0
+        self._depth_tex_h = 0
 
     def upload_yuv420p(
         self,
@@ -735,7 +1362,7 @@ class StereoTestRenderer:
         self._media_is_yuv = True
         self.src_aspect = width / float(max(1, height))
         cw, ch = width // 2, height // 2
-        if self.media_y_tex is None or self._media_tex_w != width or self._media_tex_h != height:
+        if self.media_y_tex is None or self._media_yuv_w != width or self._media_yuv_h != height:
             for t in (self.media_y_tex, self.media_u_tex, self.media_v_tex):
                 if t is not None:
                     t.release()
@@ -746,8 +1373,8 @@ class StereoTestRenderer:
                 t.filter = (moderngl.LINEAR, moderngl.LINEAR)
                 t.repeat_x = False
                 t.repeat_y = False
-            self._media_tex_w = width
-            self._media_tex_h = height
+            self._media_yuv_w = width
+            self._media_yuv_h = height
         assert self.media_y_tex is not None and self.media_u_tex is not None and self.media_v_tex is not None
         self.media_y_tex.write(y_bytes)
         self.media_u_tex.write(u_bytes)
@@ -881,9 +1508,21 @@ class StereoTestRenderer:
         qw, qx, qy, qz = quat
         half_ipd = self.ipd_m * 0.5
 
+        if self.content_mode in ("scene", "cinema", "windows"):
+            self._update_ambient(t_sec)
+        else:
+            self._amb_active_strength = 0.0
+
         self.scene_fbo.use()
         self.ctx.viewport = (0, 0, self.width, self.height)
-        clear_col = (0.015, 0.02, 0.04, 1.0) if self.content_mode == "scene" else (0.008, 0.01, 0.018, 1.0)
+        eff_imm = self._effective_immersion()
+        sky_gain = 1.0 - eff_imm
+        if eff_imm >= 0.999:
+            clear_col = (0.0, 0.0, 0.0, 1.0)
+        elif self.content_mode == "scene":
+            clear_col = (0.015 * sky_gain, 0.02 * sky_gain, 0.04 * sky_gain, 1.0)
+        else:
+            clear_col = (0.008 * sky_gain, 0.01 * sky_gain, 0.018 * sky_gain, 1.0)
         self.ctx.clear(*clear_col)
 
         if self.content_mode == "mtp":
@@ -908,6 +1547,8 @@ class StereoTestRenderer:
         else:
             self.ctx.enable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)
             px, py, pz = pos_xyz
+            head_rot = quat_to_rot_mat3(qw, qx, qy, qz)
+            head_rot_bytes = np.array(head_rot, dtype=np.float32).tobytes()
             # Left eye
             self.ctx.viewport = (0, 0, self.eye_w, self.height)
             if self.content_mode == "cinema":
@@ -916,6 +1557,7 @@ class StereoTestRenderer:
             self._draw_scene_for_eye(
                 quat_to_view_mat4(qw, qx, qy, qz, eye_offset_x=-half_ipd, pos_x=px, pos_y=py, pos_z=pz),
                 t_sec,
+                head_rot_bytes=head_rot_bytes,
             )
             self.ctx.disable(moderngl.DEPTH_TEST)
             self._draw_safety_peek_for_eye(0)
@@ -931,6 +1573,7 @@ class StereoTestRenderer:
             self._draw_scene_for_eye(
                 quat_to_view_mat4(qw, qx, qy, qz, eye_offset_x=half_ipd, pos_x=px, pos_y=py, pos_z=pz),
                 t_sec,
+                head_rot_bytes=head_rot_bytes,
             )
             self.ctx.disable(moderngl.DEPTH_TEST)
             self._draw_safety_peek_for_eye(1)
@@ -940,7 +1583,8 @@ class StereoTestRenderer:
 
         # Convert RGBA -> NV12 (Y + interleaved UV) on GPU
         self.ctx.disable(moderngl.DEPTH_TEST | moderngl.CULL_FACE)
-        self.color_tex.use(location=0)
+        output_tex = self._blur_backdrop(quat, t_sec, self.menu_rect) if self.menu_blur else self.color_tex
+        output_tex.use(location=0)
 
         self.y_fbo.use()
         self.ctx.viewport = (0, 0, self.width, self.height)
@@ -956,3 +1600,96 @@ class StereoTestRenderer:
 
     def close(self) -> None:
         self.ctx.release()
+
+    def _blur_backdrop(
+        self,
+        quat: tuple[float, float, float, float],
+        t_sec: float,
+        menu_rect: tuple[float, float, float, float] | None = None,
+    ):
+        """PC-only blur, masked by the phone menu's world orientation and angular rect; never drawn on Android."""
+        if self._blur_resources is None:
+            vert = GRID_VERT
+            frag = """#version 330 core
+                uniform sampler2D src; uniform vec2 stepUV;
+                in vec2 v_ndc; out vec4 frag_color;
+                void main() {
+                    vec2 uv = v_ndc * 0.5 + 0.5;
+                    float eye = floor(uv.x * 2.0) * 0.5;
+                    vec2 lo = vec2(eye + 0.0001, 0.0), hi = vec2(eye + 0.4999, 1.0);
+                    frag_color = texture(src, uv) * 0.40;
+                    frag_color += texture(src, clamp(uv + stepUV, lo, hi)) * 0.24;
+                    frag_color += texture(src, clamp(uv - stepUV, lo, hi)) * 0.24;
+                    frag_color += texture(src, clamp(uv + stepUV * 2.0, lo, hi)) * 0.06;
+                    frag_color += texture(src, clamp(uv - stepUV * 2.0, lo, hi)) * 0.06;
+                }"""
+            mask = """#version 330 core
+                uniform sampler2D src;
+                uniform sampler2D blurred;
+                uniform mat3 relative;
+                uniform vec2 tanFov;
+                uniform vec2 u_panel_half_rad;
+                uniform float u_panel_pitch_rad;
+                uniform float u_panel_radius_rad;
+                in vec2 v_ndc;
+                out vec4 frag_color;
+                void main() {
+                    vec2 uv = v_ndc * 0.5 + 0.5;
+                    vec2 e = vec2(fract(uv.x * 2.0), uv.y) * 2.0 - 1.0;
+                    vec3 r = relative * normalize(vec3(e * tanFov, -1.0));
+                    vec2 a = vec2(atan(r.x, -r.z), asin(clamp(r.y, -1.0, 1.0)));
+                    vec2 p = a - vec2(0.0, u_panel_pitch_rad);
+                    vec2 q = abs(p) - u_panel_half_rad + u_panel_radius_rad;
+                    float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - u_panel_radius_rad;
+                    float m = (1.0 - smoothstep(-0.008, 0.008, d)) * step(0.0, -r.z);
+                    frag_color = mix(texture(src, uv), texture(blurred, uv) * vec4(0.85, 0.85, 0.85, 1.0), m);
+                }"""
+            blur_prog = self.ctx.program(vertex_shader=vert, fragment_shader=frag)
+            mask_prog = self.ctx.program(vertex_shader=vert, fragment_shader=mask)
+            ta = self.ctx.texture((self.width // 2, self.height // 2), 4)
+            tb = self.ctx.texture((self.width // 2, self.height // 2), 4)
+            tc = self.ctx.texture((self.width, self.height), 4)
+            for tex in (ta, tb, tc):
+                tex.filter = (moderngl.LINEAR, moderngl.LINEAR)
+                tex.repeat_x = False
+                tex.repeat_y = False
+            self._blur_resources = (
+                ta, tb, tc,
+                self.ctx.framebuffer([ta]),
+                self.ctx.framebuffer([tb]),
+                self.ctx.framebuffer([tc]),
+                blur_prog, mask_prog,
+                self.ctx.vertex_array(blur_prog, []),
+                self.ctx.vertex_array(mask_prog, []),
+            )
+        ta, tb, tc, fa, fb, fc, bp, mp, bv, mv = self._blur_resources
+        if t_sec - self._blur_last >= 1.0 / 30.0:
+            self._blur_last = t_sec
+            self.ctx.viewport = (0, 0, self.width // 2, self.height // 2)
+            self.color_tex.use(0)
+            fa.use()
+            bp["src"].value = 0
+            bp["stepUV"].value = (6.0 / self.width, 0.0)
+            bv.render(moderngl.TRIANGLES, vertices=3)
+            ta.use(0)
+            fb.use()
+            bp["stepUV"].value = (0.0, 6.0 / self.height)
+            bv.render(moderngl.TRIANGLES, vertices=3)
+        rect = menu_rect if menu_rect is not None else self.menu_rect
+        w_deg, h_deg, pitch_deg, radius_deg = rect
+        anchor = np.array(quat_to_rot_mat3(*self.menu_anchor), dtype=np.float32).reshape(3, 3).T
+        frame = np.array(quat_to_rot_mat3(*quat), dtype=np.float32).reshape(3, 3).T
+        mp["relative"].write((anchor.T @ frame).T.tobytes())
+        tf = math.tan(math.radians(self.fov_y_deg) * 0.5)
+        mp["tanFov"].value = (tf * self.eye_w / self.height, tf)
+        mp["u_panel_half_rad"].value = (math.radians(w_deg * 0.5), math.radians(h_deg * 0.5))
+        mp["u_panel_pitch_rad"].value = math.radians(pitch_deg)
+        mp["u_panel_radius_rad"].value = math.radians(radius_deg)
+        mp["src"].value = 0
+        mp["blurred"].value = 1
+        self.color_tex.use(0)
+        tb.use(1)
+        fc.use()
+        self.ctx.viewport = (0, 0, self.width, self.height)
+        mv.render(moderngl.TRIANGLES, vertices=3)
+        return tc

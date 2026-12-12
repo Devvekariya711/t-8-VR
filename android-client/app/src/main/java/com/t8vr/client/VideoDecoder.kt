@@ -28,6 +28,9 @@ class VideoDecoder(
     @Volatile var videoHeight: Int = 1080
     @Volatile var lastDecodeMs: Float = 0f
     @Volatile var videoFps: Float = 0f
+    @Volatile var droppedFrames: Long = 0L
+    val queuedFrameCount: Int
+        get() = synchronized(queueLock) { frameDeque.size }
 
     private var fpsWindowStartNs = 0L
     private var fpsCount = 0
@@ -65,10 +68,12 @@ class VideoDecoder(
         val isKey = (pkt.flags and Protocol.FLAG_KEYFRAME) != 0
         synchronized(queueLock) {
             if (isKey && frameDeque.size >= 3) {
+                droppedFrames += frameDeque.size
                 frameDeque.clear()
                 needKeyframe = false
             }
             if (frameDeque.size >= 16) {
+                droppedFrames += frameDeque.size
                 frameDeque.clear()
                 if (isKey) {
                     needKeyframe = false
@@ -85,6 +90,7 @@ class VideoDecoder(
 
     fun resetWaitForKeyframe() {
         synchronized(queueLock) {
+            droppedFrames += frameDeque.size
             frameDeque.clear()
             needKeyframe = true
             queueLock.notifyAll()

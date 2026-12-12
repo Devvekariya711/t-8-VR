@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from wifi_discovery import get_local_ipv4_addrs
+from proc_tree import terminate_process_tree
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -451,19 +452,22 @@ def _start_benchmark_session(
     dim_idx: int,
     wifi_ip: str = "127.0.0.1",
     force_stop_first: bool = True,
+    bitrate_mbps: float = 30.0,
 ) -> subprocess.Popen[bytes]:
     """Start `server.py` and launch Android `MainActivity` in locked benchmark settings."""
     server_py = Path(__file__).resolve().with_name("server.py")
-    bitrate = "30" if (hz == 120 and link == "usb") else ("24" if link == "usb" else "10")
+    bitrate = str(bitrate_mbps)
     srv_args = [
         sys.executable, "-u", str(server_py),
         "--mode", stream_mode,
         "--fps", str(hz),
         "--bitrate", bitrate,
+        "--quality", "2k", "--no-gaze", "--no-adaptive",
     ]
     if stream_mode == "desktop":
         srv_args.append("--synthetic-desktop")
-    _adb_cmd(adb, ["reverse", "--remove-all"])
+    for port in (9944, 9945):
+        _adb_cmd(adb, ["reverse", "--remove", f"tcp:{port}"])
     if link == "wifi":
         srv_args.append("--wifi")
 
@@ -471,16 +475,17 @@ def _start_benchmark_session(
         srv_args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         creationflags=NO_WINDOW,
     )
     time.sleep(2.5)
-    _adb_cmd(adb, ["logcat", "-c"])
     _adb_cmd(adb, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"])
     am_args = [
         "shell", "am", "start",
         *(["-S"] if force_stop_first else []),
         "-n", "com.t8vr.client/.MainActivity",
         "--ez", "benchmark", "true",
+        "--ez", "auto_enter_vr", "true",
         "--ez", "use_60hz", "true" if hz == 60 else "false",
         "--ez", "wifi_mode", "true" if link == "wifi" else "false",
         "--es", "wifi_host", wifi_ip if link == "wifi" else "127.0.0.1",
@@ -493,14 +498,7 @@ def _start_benchmark_session(
 
 
 def _stop_proc(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        proc.terminate()
-        proc.wait(timeout=3.0)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+    terminate_process_tree(proc, graceful_stdin_cmd="quit\n", timeout_sec=3.0)
 
 
 def run_profile(duration_s: int, interval_s: int, label: str, out_csv: Path | None) -> list[TelemetrySample]:
@@ -561,6 +559,7 @@ def main() -> None:
     parser.add_argument("--label", default="usb_60hz", help="Run label recorded in single-run CSV")
     parser.add_argument("--out", type=Path, default=None, help="Output CSV path (or filename prefix in --matrix mode)")
     parser.add_argument("--with-server", action="store_true", help="Also start server.py + Android app for a clean single-run test")
+    parser.add_argument("--bitrate", type=float, default=30.0, help="Fixed benchmark bitrate in Mbps (default: 30)")
     parser.add_argument("--fps", type=int, choices=(60, 120), default=60, help="Refresh rate Hz when --with-server is set")
     parser.add_argument("--link", choices=("usb", "wifi"), default="usb", help="Link mode when --with-server is set")
     parser.add_argument("--mode", choices=("scene", "desktop", "mtp"), default="desktop", help="PC mode when --with-server is set")
@@ -583,7 +582,7 @@ def main() -> None:
         assert adb is not None
         addrs = get_local_ipv4_addrs()
         wip = args.wifi_ip or (addrs[0][0] if addrs else "127.0.0.1")
-        srv = _start_benchmark_session(adb, args.mode, args.link, args.fps, args.dim_idx, wifi_ip=wip, force_stop_first=True)
+        srv = _start_benchmark_session(adb, args.mode, args.link, args.fps, args.dim_idx, wifi_ip=wip, force_stop_first=True, bitrate_mbps=args.bitrate)
         try:
             run_profile(args.duration, args.interval, args.label, args.out)
         finally:

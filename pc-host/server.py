@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import queue
 import shutil
@@ -20,8 +21,13 @@ from typing import Any
 from desktop_capture import DesktopCapturer
 from gaze_input import GazeMouseController
 from media_player import MEDIA_LAYOUTS, MediaPlayer
+from media_session import MediaSession
 from nvenc_encoder import NvencZeroLatencyEncoder
 from opentrack_bridge import OpenTrackSender
+from adaptive_quality import AdaptiveQuality
+from skybox_env import SkyboxLoader
+from menu_protocol import ControlChannel, MessageReader, INPUT_ACTION_MENU_HELLO, MENU_MAGIC
+from menu_service import MenuService
 from protocol import (
     CALIB_ACTION_RECENTER,
     CALIB_ACTION_TOGGLE_ATW,
@@ -152,6 +158,21 @@ class ContentState:
     pc_sharpen: float = 0.0
     thermal_fps_cap: int = 0
     kb_active: bool = False
+    menu_active: bool = False
+    capture_owner: str = "none"
+    capture_deadline: float = 0.0
+    input_integrity_blocked: bool = False
+    play_requested: bool | None = None
+    environment: str = "studio"
+    prev_environment: str = "studio"
+    immersion: float = 0.0
+    custom_skybox_path: str | None = None
+    ambient_lighting: bool = True
+    ambient_intensity: float = 0.35
+    depth_card_enabled: bool = False
+    menu_blur: bool = True
+    menu_anchor: tuple[float, ...] = (1.0, 0.0, 0.0, 0.0)
+    menu_rect: tuple[float, float, float, float] = (68.0, 42.0, -4.0, 3.2)
     subs_enabled: bool = True
     srt_path: str | None = None
     mirror_enabled: bool = False
@@ -165,6 +186,62 @@ class ContentState:
     sv_buttons: int = 0
     sv_button_until: float = 0.0
     sv_recenter_seq: int = 0
+
+
+def _apply_theater_mode(content: ContentState, enabled: bool) -> None:
+    content.theater_mode = bool(enabled)
+    if content.theater_mode:
+        if content.environment != "cinema":
+            content.prev_environment = content.environment
+        content.immersion = 1.0
+    else:
+        if content.immersion >= 0.99:
+            content.immersion = 0.0
+        if content.environment == "cinema":
+            content.environment = content.prev_environment or "studio"
+
+
+def sample_y_luma_01(y_buf: bytes | bytearray | memoryview) -> float:
+    """Compute strided TV-range [16..235] -> [0.0..1.0] average luma on NV12 Y plane."""
+    if not y_buf:
+        return 0.15
+    samples = memoryview(y_buf)[::4099]
+    if not samples:
+        return 0.15
+    avg = sum(samples) / float(len(samples))
+    return max(0.0, min(1.0, (avg - 16.0) / 219.0))
+
+
+def sync_media_subtitles(
+    media_path: str | None,
+    explicit_srt_path: str | None,
+    sub_track: SrtSubtitleTrack | None,
+    sub_raster: SubtitleOverlayRasterizer | None,
+    renderer: StereoTestRenderer | None = None,
+) -> tuple[SrtSubtitleTrack | None, SubtitleOverlayRasterizer | None, int | None]:
+    """Auto-load adjacent `.srt` on media switch unless an explicit CLI `--srt` was provided."""
+    if explicit_srt_path:
+        return sub_track, sub_raster, None
+    adj_srt = find_adjacent_srt(media_path) if media_path else None
+    if adj_srt is not None and adj_srt.is_file():
+        if sub_track is None or sub_track.source_path != str(adj_srt):
+            try:
+                sub_track = SrtSubtitleTrack.from_file(adj_srt)
+            except Exception as exc:
+                print(f"[subs] warning: could not load {adj_srt}: {exc}")
+                if renderer is not None:
+                    renderer.clear_subtitle()
+                return None, sub_raster, 0
+            if sub_raster is None:
+                sub_raster = SubtitleOverlayRasterizer(1280, 180)
+            if renderer is not None:
+                renderer.clear_subtitle()
+            print(f"[subs] loaded {len(sub_track.cues)} cues from {adj_srt}")
+            return sub_track, sub_raster, -1
+        return sub_track, sub_raster, None
+    if renderer is not None:
+        renderer.clear_subtitle()
+    return None, sub_raster, 0
 
 
 def apply_projection_layout(renderer: StereoTestRenderer, mode: str, layout: str) -> None:
@@ -445,6 +522,19 @@ def handle_input_packet(
     gaze: GazeMouseController,
 ) -> None:
     """Dispatch lossless JioDive clicker / gamepad event onto active VR mode."""
+    with content_lock:
+        if content.capture_deadline and time.monotonic() >= content.capture_deadline:
+            content.menu_active = content.kb_active = False
+            content.capture_owner = "none"
+            content.capture_deadline = 0.0
+            content.sv_buttons = 0
+        if content.menu_active and pkt.action not in (INPUT_ACTION_THERMAL_HINT, INPUT_ACTION_RECENTER):
+            return
+        if content.input_integrity_blocked and pkt.action in (
+            INPUT_ACTION_KEY_UNICODE, INPUT_ACTION_KEY_VK, INPUT_ACTION_DICTATE,
+            INPUT_ACTION_CLICK, INPUT_ACTION_RIGHT_CLICK, INPUT_ACTION_DOUBLE_CLICK, INPUT_ACTION_SCROLL,
+        ):
+            return
     if pkt.action == INPUT_ACTION_KEY_UNICODE:
         gaze.send_unicode_codepoint(int(pkt.flags))
         return
@@ -474,11 +564,11 @@ def handle_input_packet(
             return
         if pkt.action == INPUT_ACTION_THEATER_MODE:
             if pkt.flags == 1:
-                content.theater_mode = True
+                _apply_theater_mode(content, True)
             elif pkt.flags == 2:
-                content.theater_mode = False
+                _apply_theater_mode(content, False)
             else:
-                content.theater_mode = not content.theater_mode
+                _apply_theater_mode(content, not content.theater_mode)
             print(f"[cinema] theater lights void -> {'ON' if content.theater_mode else 'OFF'}")
             return
         if pkt.action == INPUT_ACTION_GAZE_AUTOHIDE:
@@ -556,10 +646,12 @@ def _serve_pose_connection(
     opentrack: OpenTrackSender,
     stop_ev: threading.Event,
     idle_timeout_s: float = 10.0,
+    menu_service: MenuService | None = None,
 ) -> None:
     print(f"[pose] client connected from {addr}")
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     conn.settimeout(1.0)
+    conn = ControlChannel(conn)
     with calib_lock:
         old = pose_sock_holder["sock"]
         pose_sock_holder["sock"] = conn
@@ -589,7 +681,8 @@ def _serve_pose_connection(
     except OSError:
         pass
 
-    buf = bytearray()
+    reader = MessageReader()
+    menu_negotiated = False
     pkt_size = POSE_STRUCT.size
     assert pkt_size == INPUT_STRUCT.size
     last_rx = time.monotonic()
@@ -605,23 +698,23 @@ def _serve_pose_connection(
             if not chunk:
                 break
             last_rx = time.monotonic()
-            buf.extend(chunk)
-            full_count = len(buf) // pkt_size
-            if full_count == 0:
-                continue
-
             latest_pose: PosePacket | None = None
             pose_pkts = 0
-            for idx in range(full_count):
-                off = idx * pkt_size
-                magic = struct.unpack_from("<I", buf, off)[0]
-                raw_pkt = bytes(buf[off : off + pkt_size])
+            for magic, raw_pkt in reader.feed(chunk):
                 if magic == INPUT_MAGIC:
-                    handle_input_packet(InputPacket.unpack(raw_pkt), content_lock, content, gaze)
+                    inp = InputPacket.unpack(raw_pkt)
+                    if inp.action == INPUT_ACTION_MENU_HELLO and menu_service is not None:
+                        menu_service.attach(conn)
+                        menu_negotiated = True
+                    else:
+                        handle_input_packet(inp, content_lock, content, gaze)
                 elif magic == POSE_MAGIC:
                     latest_pose = PosePacket.unpack(raw_pkt)
                     pose_pkts += 1
-            del buf[: full_count * pkt_size]
+                elif menu_negotiated and menu_service is not None:
+                    menu_service.receive(conn, magic, raw_pkt)
+                else:
+                    raise ValueError("Menu extension used before negotiation")
 
             if latest_pose is not None:
                 qw, qx, qy, qz = quat_normalize(
@@ -693,6 +786,7 @@ def _pose_accept_loop(
     auth_key: bytes | None = None,
     rate_limiter: AuthRateLimiter | None = None,
     idle_timeout_s: float = 10.0,
+    menu_service: MenuService | None = None,
 ) -> None:
     srv.settimeout(0.5)
     while not stop_ev.is_set():
@@ -716,7 +810,7 @@ def _pose_accept_loop(
             args=(
                 conn, addr, pose_lock, pose, pose_sock_holder,
                 calib_lock, calib, content_lock, content,
-                gaze, steamvr, opentrack, stop_ev, idle_timeout_s,
+                gaze, steamvr, opentrack, stop_ev, idle_timeout_s, menu_service,
             ),
             daemon=True,
         ).start()
@@ -870,8 +964,63 @@ def _stdin_control_loop(
             if parsed_bool is None:
                 continue
             with content_lock:
-                content.theater_mode = parsed_bool
+                _apply_theater_mode(content, parsed_bool)
             print(f"[cinema] theater lights void -> {'ON' if parsed_bool else 'OFF'}")
+        elif verb == "ENV":
+            env_val = arg.strip().lower()
+            if env_val not in ("studio", "lounge", "cinema", "custom"):
+                continue
+            with content_lock:
+                if env_val == "cinema":
+                    if content.environment != "cinema":
+                        content.prev_environment = content.environment
+                    content.environment = "cinema"
+                    content.theater_mode = True
+                    content.immersion = 1.0
+                else:
+                    content.environment = env_val
+                    content.prev_environment = env_val
+                    content.theater_mode = False
+                    if content.immersion >= 0.99:
+                        content.immersion = 0.0
+            print(f"[env] environment -> {env_val}")
+        elif verb == "IMMERSION":
+            try:
+                val = float(arg)
+            except ValueError:
+                continue
+            if not math.isfinite(val):
+                continue
+            val = max(0.0, min(1.0, val))
+            with content_lock:
+                content.immersion = val
+                if val >= 0.999:
+                    if content.environment != "cinema":
+                        content.prev_environment = content.environment
+                    content.theater_mode = True
+                else:
+                    content.theater_mode = False
+                    if content.environment == "cinema":
+                        content.environment = content.prev_environment or "studio"
+            print(f"[env] immersion -> {val:.2f}")
+        elif verb == "AMBIENT":
+            parsed_bool = _parse_ctrl_bool(arg)
+            if parsed_bool is not None:
+                with content_lock:
+                    content.ambient_lighting = parsed_bool
+                print(f"[env] ambient lighting -> {'ON' if parsed_bool else 'OFF'}")
+            else:
+                try:
+                    val = float(arg)
+                except ValueError:
+                    continue
+                if not math.isfinite(val):
+                    continue
+                val = max(0.0, min(1.0, val))
+                with content_lock:
+                    content.ambient_intensity = val
+                    content.ambient_lighting = val > 0.0
+                print(f"[env] ambient intensity -> {val:.2f}")
         elif verb == "AUTOHIDE":
             parsed_bool = _parse_ctrl_bool(arg)
             if parsed_bool is None:
@@ -939,7 +1088,7 @@ def _keyboard_calib_loop(
                     content.gaze_enabled = not content.gaze_enabled
                     print(f"[gaze] hands-free gaze clicker -> {'ON' if content.gaze_enabled else 'OFF'}")
                 elif key == "b":
-                    content.theater_mode = not content.theater_mode
+                    _apply_theater_mode(content, not content.theater_mode)
                     print(f"[cinema] theater lights void -> {'ON' if content.theater_mode else 'OFF'}")
                 elif key == "s":
                     content.pc_sharpen = 0.0 if content.pc_sharpen > 0.05 else 0.45
@@ -1229,6 +1378,22 @@ def run_server(
     client_holder: dict[str, socket.socket | None] = {"sock": None}
     force_idr_ev = threading.Event()
     stop_ev = threading.Event()
+    from window_capture import WindowManager
+    windows = WindowManager()
+    quality = AdaptiveQuality(bitrate_mbps, is_wifi)
+    menu = MenuService(content, content_lock, calib, calib_lock, save_calib, gaze,
+                       opentrack, stop_ev, quality, windows=windows)
+    cfg_skybox = str(menu.library.config.get("skybox", "") or "").strip()
+    if cfg_skybox:
+        p_sky = Path(cfg_skybox).expanduser()
+        if p_sky.is_file():
+            with content_lock:
+                content.custom_skybox_path = str(p_sky.resolve())
+                content.environment = "custom"
+                content.prev_environment = "custom"
+    skybox_loader = SkyboxLoader(max_edge=min(4096, renderer.max_tex_size))
+    encoder.maximum_bitrate_mbps = quality.maximum
+    encoder.set_bitrate_mbps(min(bitrate_mbps, quality.maximum))
 
     # Double-buffer queues so GPU render & NVENC encode run concurrently
     free_q: queue.Queue[RenderSlot] = queue.Queue(maxsize=2)
@@ -1310,30 +1475,15 @@ def run_server(
                         pass
 
                 if adaptive_bitrate and tx_ms > 0.0:
-                    min_bps = 6.0 if is_wifi else 12.0
-                    stall_ms = 12.0 if is_wifi else 18.0
-                    if tx_ms > stall_ms:
-                        slow_tx_streak += 1
-                        fast_tx_streak = 0
-                        if slow_tx_streak >= 2 and cur_bps > min_bps:
-                            cur_bps = round(max(min_bps, cur_bps * 0.72), 1)
-                            encoder.set_bitrate_mbps(cur_bps)
-                            slow_tx_streak = 0
-                            force_idr_ev.set()
-                            print(f"[wifi] tx stall ({tx_ms:.1f}ms) -> bitrate adapted to {cur_bps:.1f} Mbps")
-                        elif tx_ms > 45.0:
-                            force_idr_ev.set()
-                    else:
-                        slow_tx_streak = 0
-                        if cur_bps < base_bps and tx_ms < 5.0:
-                            fast_tx_streak += 1
-                            if fast_tx_streak >= fps * 4:
-                                cur_bps = round(min(base_bps, cur_bps * 1.15 + 0.5), 1)
-                                encoder.set_bitrate_mbps(cur_bps)
-                                fast_tx_streak = 0
-                                print(f"[wifi] link recovered -> bitrate raised to {cur_bps:.1f} Mbps")
-                        else:
-                            fast_tx_streak = 0
+                    with content_lock:
+                        quality_mode = content.mode
+                    with menu.lock:
+                        wanted = quality.tick(time.monotonic(), tx_ms, quality_mode, fps)
+                        encoder.maximum_bitrate_mbps = min(quality.maximum, quality.telemetry.max_mbps)
+                    if abs(wanted-cur_bps) >= .1:
+                        cur_bps = encoder.set_bitrate_mbps(wanted)
+                        force_idr_ev.set()
+                        print(f"[quality] {cur_bps:.1f} Mbps: {quality.reason}")
 
             stat_frames += 1
             stat_bytes += len(payload)
@@ -1368,7 +1518,7 @@ def run_server(
         args=(
             pose_srv, pose_lock, pose, pose_sock_holder, calib_lock, calib,
             content_lock, content, gaze, steamvr, opentrack, stop_ev,
-            auth_key, rate_limiter,
+            auth_key, rate_limiter, 10.0, menu,
         ),
         daemon=True,
     )
@@ -1399,15 +1549,23 @@ def run_server(
 
     frame_period = 1.0 / float(fps)
     capturer: DesktopCapturer | None = None
-    media_player: MediaPlayer | None = None
+    media_player = MediaSession()
+    media_source = object()
+    media_format = ""
+    media_was_active = False
+    last_window_seq = -1
     last_desk_seq = -1
-    last_media_seq = -1
+    last_media_upload_seq = -1
+    last_skybox_seq = 0
+    last_depth_seq = -1
+    prev_custom_skybox: str | None = None
     last_sv_seq = -1
     last_sub_key = -1
     last_peek_seq = -1
     desk_sub_paused = False
     desk_sub_t_sec = 0.0
     desk_sub_prev_wall = time.perf_counter()
+    lum_ema = 0.15
     frame_id = 0
     t_start = time.perf_counter()
     next_deadline = t_start
@@ -1454,7 +1612,7 @@ def run_server(
                 gaze_follow = content.gaze_follow
                 auto_hide_gaze = content.auto_hide_gaze
                 theater_on = content.theater_mode
-                kb_open = content.kb_active
+                kb_open = content.kb_active or content.menu_active
                 subs_on = content.subs_enabled
                 want_mirror = content.mirror_enabled
                 want_6dof = content.track_6dof
@@ -1464,12 +1622,29 @@ def run_server(
                 renderer.pc_sharpen = content.pc_sharpen
                 renderer.screen_arc_deg = content.screen_arc_deg
                 renderer.screen_distance_m = content.screen_distance_m
+                env_name = content.environment
+                immersion_val = content.immersion
+                custom_skybox = content.custom_skybox_path
+                ambient_on = content.ambient_lighting
+                ambient_val = content.ambient_intensity
+                depth_card_on = content.depth_card_enabled
+                renderer.environment = env_name
+                renderer.immersion = immersion_val
+                renderer.ambient_lighting = ambient_on
+                renderer.ambient_intensity = ambient_val
+                renderer.menu_blur = content.menu_blur and content.menu_active
+                renderer.menu_anchor = content.menu_anchor
+                renderer.menu_rect = content.menu_rect
                 toggle_pause = content.toggle_pause_req
                 content.toggle_pause_req = False
                 seek_delta = content.seek_delta_sec
                 content.seek_delta_sec = 0.0
                 cycle_layout = content.cycle_media_layout_req
                 content.cycle_media_layout_req = False
+                desired_play = content.play_requested
+                content.play_requested = None
+                requested_media = content.media_path
+                requested_layout = content.media_layout
 
             if want_mirror and not spectator_mirror.is_open:
                 if spectator_mirror.start():
@@ -1483,6 +1658,30 @@ def run_server(
             gaze.theater_mode = theater_on
             renderer.theater_mode = theater_on
             renderer.gaze_active = 0.0
+            if custom_skybox != prev_custom_skybox or env_name == "custom":
+                prev_custom_skybox = custom_skybox
+                skybox_loader.request(custom_skybox)
+            sb_loaded = skybox_loader.poll()
+            if sb_loaded is not None:
+                sb_seq, sb_path, sb_w, sb_h, sb_bgra = sb_loaded
+                if sb_seq != last_skybox_seq:
+                    if sb_bgra:
+                        renderer.upload_skybox_bgra(sb_w, sb_h, sb_bgra)
+                    elif sb_path is None:
+                        renderer.clear_custom_skybox()
+                    last_skybox_seq = sb_seq
+            if cur_mode != "media":
+                renderer.depth_card_active = False
+                if not depth_card_on and last_depth_seq != -1:
+                    renderer.clear_depth_map()
+                    last_depth_seq = -1
+            windows.active = cur_mode == "windows"
+            if cur_mode != "windows":
+                gaze.target_rect = None
+                gaze.window_focus = None
+            if media_was_active != (cur_mode == "media"):
+                media_was_active = cur_mode == "media"
+                media_player.command("active", media_was_active)
 
             with pose_lock:
                 seq_id = pose.seq_id
@@ -1560,39 +1759,70 @@ def run_server(
                     apply_projection_layout(renderer, "steamvr", "sbs_immersive")
                 else:
                     apply_projection_layout(renderer, "scene", "flat")
+            elif cur_mode == "windows":
+                wf = windows.frame()
+                if wf is not None:
+                    wseq,ww,wh,wb,sizes = wf
+                    if wseq != last_window_seq:
+                        renderer.upload_bgra(ww,wh,wb)
+                        last_window_seq = wseq
+                    renderer.window_sizes = sizes
+                renderer.window_slots = windows.snapshot()
+                renderer.window_hover = windows.gaze((qw,qx,qy,qz),gaze,gaze_follow and not kb_open) if not kb_open else (-1,.5,.5)
+                renderer.content_mode = "windows"
             elif cur_mode == "media":
-                if media_player is None:
-                    media_player = MediaPlayer(
-                        source=content.media_path,
-                        layout=content.media_layout,
-                        loop=True,
+                if requested_media != media_source:
+                    media_source = requested_media
+                    media_format = requested_layout
+                    media_player.command("load", (requested_media, requested_layout))
+                    last_media_upload_seq = -1
+                    last_depth_seq = -1
+                    renderer.clear_depth_map()
+                    sub_track, sub_raster, new_sub_key = sync_media_subtitles(
+                        requested_media, srt_path, sub_track, sub_raster, renderer
                     )
-                    last_media_seq = -1
-                    if content.media_path:
-                        print(f"[media] playing {content.media_path} (layout={media_player.layout})")
-                    else:
-                        print(
-                            f"[media] built-in {media_player.layout} demo active "
-                            f"(pass --input \"path\\to\\video.mp4\" to play a real movie)"
-                        )
+                    if new_sub_key is not None:
+                        last_sub_key = new_sub_key
+                elif requested_layout != media_format and requested_layout != "auto":
+                    media_player.command("format", requested_layout)
+                    media_format = requested_layout
                 if cycle_layout:
-                    new_l = media_player.cycle_layout()
-                    with content_lock:
-                        content.media_layout = new_l
-                    print(f"[media] layout -> {new_l}")
+                    media_player.command("cycle")
                 if toggle_pause:
-                    p = media_player.toggle_pause()
-                    print(f"[media] {'PAUSED' if p else 'PLAYING'}")
+                    media_player.command("toggle")
+                if desired_play is not None:
+                    media_player.command("play", desired_play)
                 if abs(seek_delta) > 0.1:
-                    media_player.seek(seek_delta)
-                mf = media_player.get_frame()
-                if mf.seq != last_media_seq:
-                    if mf.is_yuv:
-                        renderer.upload_yuv420p(mf.width, mf.height, mf.y_bytes, mf.u_bytes, mf.v_bytes)
+                    media_snap = media_player.snapshot()
+                    if media_snap.get("mediaKind") == "image":
+                        if hasattr(menu, "step_media"):
+                            menu.step_media(1 if seek_delta > 0 else -1)
                     else:
-                        renderer.upload_bgra(mf.width, mf.height, mf.bgra_bytes)
-                    last_media_seq = mf.seq
-                apply_projection_layout(renderer, "media", mf.layout)
+                        media_player.command("seek", seek_delta)
+                mf = media_player.get_frame()
+                if mf is not None:
+                    up_seq = mf.upload_seq if getattr(mf, "upload_seq", 0) > 0 else mf.seq
+                    if up_seq != last_media_upload_seq:
+                        if mf.is_yuv:
+                            renderer.upload_yuv420p(mf.width, mf.height, mf.y_bytes, mf.u_bytes, mf.v_bytes)
+                        else:
+                            renderer.upload_bgra(mf.width, mf.height, mf.bgra_bytes)
+                        last_media_upload_seq = up_seq
+                apply_projection_layout(renderer, "media", mf.layout if mf is not None else "flat")
+                if depth_card_on and mf is not None and mf.layout == "flat":
+                    renderer.depth_card_active = True
+                    get_depth = getattr(media_player, "get_depth_map", None)
+                    depth_item = get_depth() if callable(get_depth) else None
+                    if depth_item is not None:
+                        dseq, dw, dh, dbytes = depth_item
+                        if dseq != last_depth_seq:
+                            renderer.upload_depth_map(dw, dh, dbytes)
+                            last_depth_seq = dseq
+                else:
+                    renderer.depth_card_active = False
+                    if not depth_card_on and last_depth_seq != -1:
+                        renderer.clear_depth_map()
+                        last_depth_seq = -1
             elif cur_mode == "mtp":
                 apply_projection_layout(renderer, "mtp", "flat")
             else:
@@ -1601,7 +1831,7 @@ def run_server(
             if sub_track is not None and sub_raster is not None and subs_on and cur_mode in ("media", "desktop"):
                 now_wall = time.perf_counter()
                 if cur_mode == "media" and media_player is not None:
-                    sub_pts = media_player.current_pts_sec
+                    sub_pts = media_player.snapshot()["pos"]
                 else:
                     if toggle_pause:
                         desk_sub_paused = not desk_sub_paused
@@ -1627,6 +1857,22 @@ def run_server(
             t_r0 = time.perf_counter()
             renderer.render_nv12((qw, qx, qy, qz), t_r0 - t_start, slot.y_buf, slot.uv_buf, pos_xyz=pos_xyz)
             t_r1 = time.perf_counter()
+            lum_ema = 0.25 * sample_y_luma_01(slot.y_buf) + 0.75 * lum_ema
+            if cur_mode == "media":
+                state_values = media_player.snapshot()
+                if "mediaKind" not in state_values:
+                    state_values["mediaKind"] = "none"
+            else:
+                state_values = {
+                    "play": False,
+                    "pos": 0.,
+                    "dur": 0.,
+                    "format": desk_layout,
+                    "loading": False,
+                    "error": windows.error if cur_mode == "windows" else "",
+                    "mediaKind": "none",
+                }
+            menu.publish_frame(mode=cur_mode, fps=effective_fps, scene_luminance=round(lum_ema, 3), **state_values)
 
             slot.frame_id = frame_id
             slot.seq_id = seq_id
@@ -1639,6 +1885,7 @@ def run_server(
         print("\n[host] shutting down...")
     finally:
         stop_ev.set()
+        menu.close()
         t_enc.join(timeout=1.0)
         if beacon is not None:
             beacon.stop()
@@ -1646,6 +1893,7 @@ def run_server(
             capturer.stop()
         if media_player is not None:
             media_player.close()
+        skybox_loader.close()
         spectator_mirror.stop()
         webcam_svc.stop()
         if sub_raster is not None:
@@ -1712,7 +1960,7 @@ def main() -> None:
     parser.add_argument("--distance", type=float, default=1.9, help="Virtual cinema viewing distance in meters (default: 1.9)")
     parser.add_argument("--fps", type=int, default=60, help="Target stream FPS (default: 60)")
     parser.add_argument("--quality", choices=tuple(QUALITY_PRESETS.keys()), default=None, help="Render preset: native (2340x1080), balanced (3520x1620), 2k (3840x1776 default), max (4096x1888)")
-    parser.add_argument("--bitrate", type=float, default=None, help="Target CBR bitrate in Mbps (default: 30 USB, 16 Wi-Fi)")
+    parser.add_argument("--bitrate", type=float, default=None, help="Initial target bitrate in Mbps (default: 30; thermal/link adaptation may lower it)")
     parser.add_argument("--codec", choices=("hevc", "h264"), default="hevc", help="Hardware NVENC codec (default: hevc)")
     parser.add_argument("--width", type=int, default=3840, help=argparse.SUPPRESS)
     parser.add_argument("--height", type=int, default=1776, help=argparse.SUPPRESS)
@@ -1737,7 +1985,7 @@ def main() -> None:
     bind_host = "0.0.0.0" if args.wifi else args.bind
     use_adb = not args.no_adb and not args.wifi and bind_host == "127.0.0.1"
     is_wifi = bind_host != "127.0.0.1"
-    bitrate_mbps = args.bitrate if args.bitrate is not None else (16.0 if is_wifi else 30.0)
+    bitrate_mbps = args.bitrate if args.bitrate is not None else 30.0
     stream_w, stream_h = QUALITY_PRESETS[args.quality] if args.quality is not None else (args.width, args.height)
     run_server(
         width=stream_w,

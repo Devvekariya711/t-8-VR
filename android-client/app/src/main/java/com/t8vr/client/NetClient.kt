@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.abs
+import org.json.JSONObject
 
 class NetClient(
     host: String = Protocol.DEFAULT_HOST,
@@ -27,6 +28,7 @@ class NetClient(
     private val onVideoReconnect: () -> Unit,
     private val onCalibrationReceived: (CalibrationPacket) -> Unit,
     private val onAuthRequired: ((rejected: Boolean) -> Unit)? = null,
+    private val onMenuMessage: ((Int, JSONObject) -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(false)
     private var poseThread: Thread? = null
@@ -46,6 +48,11 @@ class NetClient(
     @Volatile var jitterMs = 0f
     @Volatile var statusHint = "Connecting..."
     @Volatile var authNeeded = false
+    @Volatile var menuReady = false
+        private set
+    @Volatile var lastVideoReceivedNs = 0L
+        private set
+    private val pendingMenu = ArrayDeque<ByteArray>()
 
     // Single-slot latest pose mailbox + lossless input event queue
     private val poseLock = Object()
@@ -207,6 +214,17 @@ class NetClient(
         }
     }
 
+    fun sendMenu(kind: Int, value: JSONObject): Boolean {
+        if (!menuReady || !poseConnected) return false
+        val bytes = MenuWire.pack(kind, value)
+        synchronized(poseLock) {
+            if (pendingMenu.size >= 64) return false
+            pendingMenu.addLast(bytes)
+            poseLock.notifyAll()
+        }
+        return true
+    }
+
     fun submitPose(seqId: Int, tsNs: Long, qw: Float, qx: Float, qy: Float, qz: Float) {
         if (!poseConnected) return
         synchronized(poseLock) {
@@ -237,21 +255,41 @@ class NetClient(
                     throw IOException("Pose auth failed")
                 }
                 poseConnected = true
+                menuReady = false
+                synchronized(poseLock) { pendingMenu.clear(); pendingInputs.clear() }
                 authNeeded = false
                 statusHint = if (videoConnected) "Connected" else "Waiting for video stream..."
                 onConnectionChanged(poseConnected, videoConnected)
+                sendInputAction(MenuWire.HELLO_ACTION, flags = 1)
                 val activeSock = sock
                 val out = activeSock.getOutputStream()
                 val dis = DataInputStream(activeSock.getInputStream())
 
                 calibReader = Thread({
-                    val cBuf = ByteArray(Protocol.CALIB_PACKET_BYTES)
+                    val prefix = ByteArray(4)
                     try {
                         while (running.get() && !activeSock.isClosed) {
-                            dis.readFully(cBuf)
-                            Protocol.unpackCalibration(cBuf)?.let(onCalibrationReceived)
+                            dis.readFully(prefix)
+                            val magic = ByteBuffer.wrap(prefix).order(ByteOrder.LITTLE_ENDIAN).int
+                            if (magic == Protocol.CALIB_MAGIC) {
+                                val packet = ByteArray(Protocol.CALIB_PACKET_BYTES)
+                                prefix.copyInto(packet)
+                                dis.readFully(packet, 4, packet.size - 4)
+                                Protocol.unpackCalibration(packet)?.let(onCalibrationReceived)
+                            } else if (magic == MenuWire.MAGIC) {
+                                val version = dis.readUnsignedByte()
+                                val kind = dis.readUnsignedByte()
+                                val length = dis.readUnsignedByte() or (dis.readUnsignedByte() shl 8)
+                                if (version != 1 || length > 1016) throw IOException("Unsupported menu packet")
+                                val payload = ByteArray(length)
+                                dis.readFully(payload)
+                                val value = JSONObject(String(payload, Charsets.UTF_8))
+                                if (kind == MenuWire.HELLO) menuReady = true
+                                onMenuMessage?.invoke(kind, value)
+                            } else throw IOException("Unknown control packet")
                         }
                     } catch (_: Exception) {
+                        try { activeSock.close() } catch (_: Exception) { }
                     }
                 }, "NetCalibReadThread").apply { start() }
 
@@ -266,14 +304,20 @@ class NetClient(
                     var y = 0f
                     var z = 0f
                     flushedInputs.clear()
+                    var menuPacket: ByteArray? = null
                     synchronized(poseLock) {
-                        while (running.get() && !hasPendingPose && pendingInputs.isEmpty()) {
+                        while (running.get() && !hasPendingPose && pendingInputs.isEmpty() && pendingMenu.isEmpty()) {
                             poseLock.wait(200)
                         }
                         if (!running.get()) break
                         while (pendingInputs.isNotEmpty()) {
                             flushedInputs.add(pendingInputs.removeFirst())
                         }
+                        val urgentCapture = pendingMenu.firstOrNull {
+                            it.size >= 6 && (it[5].toInt() and 0xff) == MenuWire.CAPTURE
+                        }
+                        menuPacket = urgentCapture?.also { pendingMenu.remove(it) }
+                            ?: if (pendingMenu.isNotEmpty()) pendingMenu.removeFirst() else null
                         if (hasPendingPose) {
                             sendPose = true
                             seq = pendingSeq
@@ -285,20 +329,27 @@ class NetClient(
                             hasPendingPose = false
                         }
                     }
-                    for (inPkt in flushedInputs) {
-                        out.write(inPkt, 0, Protocol.INPUT_PACKET_BYTES)
-                    }
-                    if (!sendPose) continue
+                    // Pose is always written before menu/catalog traffic on this socket.
                     // On Wi-Fi, cap TCP pose upload to ~80 Hz so reverse-channel ACKs do not choke video airtime.
-                    if (targetHost != Protocol.DEFAULT_HOST) {
+                    if (sendPose && targetHost != Protocol.DEFAULT_HOST) {
                         val nowNs = System.nanoTime()
                         if (nowNs - lastPoseTxNs < 12_500_000L) {
-                            continue
+                            sendPose = false
                         }
                         lastPoseTxNs = nowNs
                     }
-                    Protocol.packPose(pktBuf, seq, ts, w, x, y, z)
-                    out.write(raw, 0, Protocol.POSE_PACKET_BYTES)
+                    if (sendPose) {
+                        Protocol.packPose(pktBuf, seq, ts, w, x, y, z)
+                        out.write(raw, 0, Protocol.POSE_PACKET_BYTES)
+                    }
+                    val capturePacket = menuPacket
+                    if (capturePacket != null && capturePacket.size >= 6 &&
+                        (capturePacket[5].toInt() and 0xff) == MenuWire.CAPTURE) {
+                        out.write(capturePacket)
+                        menuPacket = null
+                    }
+                    for (inPkt in flushedInputs) out.write(inPkt)
+                    menuPacket?.let { out.write(it) }
                 }
             } catch (_: Exception) {
                 poseConnected = false
@@ -316,6 +367,7 @@ class NetClient(
                     break
                 }
             } finally {
+                menuReady = false
                 try {
                     sock?.close()
                 } catch (_: IOException) {
@@ -380,6 +432,7 @@ class NetClient(
                     val payload = ByteArray(payloadLen)
                     dis.readFully(payload)
                     val recvDoneNs = System.nanoTime()
+                    lastVideoReceivedNs = recvDoneNs
                     if (prevRecvNs > 0L) {
                         val dtMs = ((recvDoneNs - prevRecvNs) / 1_000_000f).coerceIn(0.1f, 250f)
                         avgFrameMs = avgFrameMs * 0.9f + dtMs * 0.1f
