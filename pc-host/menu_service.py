@@ -11,17 +11,20 @@ import threading
 import time
 
 from adaptive_quality import AdaptiveQuality
+from clipboard_sync import ClipboardSyncService
+from lens_lut import build_distortion_lut_mesh, get_lens_preset, save_distortion_lut
 from menu_library import IMAGE_EXTENSIONS, MenuLibrary
 from menu_protocol import HELLO, COMMAND, RESULT, STATE, TELEMETRY, CAPTURE, CATALOG, ASSET, MAX_PAYLOAD, ControlChannel
 from windows_services import foreground_integrity_blocked
 
 MODES = {"scene", "desktop", "media", "steamvr", "mtp", "windows"}
-FORMATS = {"flat", "sbs", "ou", "sbs_immersive", "vr180", "vr360", "vr360_tb"}
+FORMATS = {"flat", "sbs", "ou", "sbs_immersive", "vr180", "vr360", "vr360_tb", "ultrawide"}
 MUTATING_ACTIONS = {
     "window", "mode", "environment", "arc", "play", "format", "cycle_format",
     "subtitles", "gaze", "theater", "blur", "bitrate", "opentrack", "play_file",
     "mirror", "sharpen", "immersion", "set_skybox", "ambient_light", "media_step",
-    "depth_card",
+    "depth_card", "spatial_audio", "audio_output", "record", "lens_preset",
+    "export_lut", "clipboard_push", "clipboard_pull", "device_info",
 }
 
 
@@ -63,6 +66,17 @@ def _fit_state_payload(state: dict, max_bytes: int = MAX_PAYLOAD) -> dict:
                 slot["title"] = _truncate_utf8(slot["title"], cap)
         if _json_byte_len(trimmed) <= max_bytes:
             return trimmed
+    for opt_key in ("predLeadMs", "clockRttMs", "recordSec"):
+        if opt_key in trimmed:
+            trimmed.pop(opt_key, None)
+            if _json_byte_len(trimmed) <= max_bytes:
+                return trimmed
+    for slot in trimmed.get("windowSlots", []):
+        if isinstance(slot, dict):
+            for s_key in ("distance", "pitch", "yaw"):
+                slot.pop(s_key, None)
+            if _json_byte_len(trimmed) <= max_bytes:
+                return trimmed
     for key, val in list(trimmed.items()):
         if isinstance(val, str) and len(val.encode("utf-8")) > 16:
             trimmed[key] = _truncate_utf8(val, 16)
@@ -82,11 +96,18 @@ def number(value, low, high):
 
 class MenuService:
     def __init__(self, content, content_lock, calib, calib_lock, save_calib, gaze, opentrack,
-                 stop, quality: AdaptiveQuality, windows=None, library=None):
+                 stop, quality: AdaptiveQuality, windows=None, library=None,
+                 clipboard: ClipboardSyncService | None = None, recorder=None,
+                 device_resolver=None, clock_sync=None):
         self.content, self.content_lock = content, content_lock
         self.calib, self.calib_lock, self.save_calib = calib, calib_lock, save_calib
         self.gaze, self.opentrack, self.stop = gaze, opentrack, stop
         self.quality, self.windows = quality, windows
+        self.clipboard = clipboard or ClipboardSyncService()
+        self.recorder = recorder
+        self.device_resolver = device_resolver
+        self.clock_sync = clock_sync
+        self._last_cmd_extra: dict | None = None
         self.library = library or MenuLibrary()
         q = self.library.config.get("quality", {})
         quality.maximum = min(number(q.get("maximumMbps", 80), 4, 200), quality.transport_maximum)
@@ -109,6 +130,9 @@ class MenuService:
             "ambient_lighting": True,
             "ambient_intensity": 0.35,
             "depth_card_enabled": False,
+            "lens_preset": "jiodive_stock",
+            "profile_name": "SM-A356E",
+            "encoder_name": "hevc_nvenc",
         }
         sky_cfg = self.library.config.get("skybox")
         if isinstance(sky_cfg, str) and sky_cfg.strip():
@@ -145,6 +169,14 @@ class MenuService:
         if kind == TELEMETRY:
             with self.lock:
                 self.quality.telemetry.update(value, time.monotonic())
+            if self.clock_sync is not None and "clockRttMs" in value:
+                try:
+                    self.clock_sync.update_from_client_report(
+                        float(value.get("clockRttMs", 0.0)),
+                        int(value.get("clockOffsetNs", 0)),
+                    )
+                except (TypeError, ValueError):
+                    pass
         elif kind == CAPTURE:
             owner = value.get("owner")
             if owner not in ("none", "menu", "keyboard", "local_keyboard", "recovery"):
@@ -190,8 +222,10 @@ class MenuService:
             except queue.Full:
                 self._result(channel, cid, False, "Host is busy; retry")
 
-    def _result(self, channel, cid, ok, error=""):
+    def _result(self, channel, cid, ok, error="", extra: dict | None = None):
         result = {"id": cid, "ok": ok, "error": error[:200], "version": self.state_version}
+        if extra:
+            result.update(extra)
         with self.lock:
             if channel is not self.channel:
                 return
@@ -259,7 +293,24 @@ class MenuService:
                 "hasCustomSkybox": bool(self._get_c(c, "custom_skybox_path", None)),
                 "mediaKind": media_kind,
                 "depthCard": bool(self._get_c(c, "depth_card_enabled", False)),
+                "spatialAudio": bool(self._get_c(c, "spatial_audio", True)),
+                "audioOutput": str(self._get_c(c, "audio_output", "pc")),
+                "lensPreset": str(self._get_c(c, "lens_preset", "jiodive_stock")),
             })
+            if c.mode == "desktop":
+                state["format"] = c.desktop_layout
+        if self.recorder is not None:
+            rec_snap = self.recorder.snapshot()
+            state["recording"] = bool(rec_snap.get("recording", False))
+            if state["recording"]:
+                state["recordSec"] = rec_snap.get("recordSec", 0.0)
+        else:
+            state["recording"] = bool(self._get_c(c, "record_requested", False))
+        if self.clock_sync is not None:
+            cs = self.clock_sync.snapshot()
+            if cs.samples > 0:
+                state["clockRttMs"] = cs.rtt_ms
+                state["predLeadMs"] = cs.prediction_lead_ms
         state["windowCaptureAvailable"] = bool(self.windows and self.windows.available)
         state["windowSlots"] = [
             {
@@ -268,6 +319,9 @@ class MenuService:
                 "title": _truncate_utf8(str(s.get("title", "") or ""), 32),
                 "scale": s["scale"],
                 "curved": s["curved"],
+                "yaw": round(float(s.get("yaw", 0.0)), 1),
+                "pitch": round(float(s.get("pitch", 0.0)), 1),
+                "distance": round(float(s.get("distance", 2.2)), 2),
             }
             for s in (self.windows.snapshot() if self.windows else [])
         ]
@@ -282,8 +336,9 @@ class MenuService:
                 if ch is not self.channel:
                     continue
                 try:
+                    self._last_cmd_extra = None
                     self._execute(ch, cmd)
-                    self._result(ch, cid, True)
+                    self._result(ch, cid, True, extra=self._last_cmd_extra)
                 except Exception as exc:
                     self._result(ch, cid, False, str(exc))
             except queue.Empty:
@@ -436,6 +491,57 @@ class MenuService:
             self.opentrack.enabled = value
             self.last_send = 0.0
             return
+        if action == "record":
+            if not isinstance(value, bool):
+                raise ValueError("Expected recording toggle boolean")
+            with self.content_lock:
+                self._set_c(self.content, "record_requested", value)
+            self.last_send = 0.0
+            return
+        if action == "lens_preset":
+            preset = get_lens_preset(str(value or "jiodive_stock"))
+            with self.calib_lock:
+                self.calib.k1 = preset.k1
+                self.calib.k2 = preset.k2
+                self.calib.zoom = preset.zoom
+                self.calib.ca_offset = preset.ca_offset
+                self.calib.render_fov_deg = preset.render_fov_deg
+                self.calib.view_fov_deg = preset.view_fov_deg
+                self.calib.seq += 1
+                self.save_calib(self.calib)
+            with self.content_lock:
+                self._set_c(self.content, "lens_preset", preset.id)
+            self.last_send = 0.0
+            return
+        if action == "export_lut":
+            with self.calib_lock:
+                mesh = build_distortion_lut_mesh(
+                    grid_n=17,
+                    k1=self.calib.k1,
+                    k2=self.calib.k2,
+                    zoom=self.calib.zoom,
+                )
+            path = save_distortion_lut(mesh)
+            self._last_cmd_extra = {"lutPath": str(path), "gridN": mesh["gridN"]}
+            return
+        if action == "clipboard_push":
+            clean = self.clipboard.accept_from_phone(str(value or ""))
+            self._last_cmd_extra = {"clipLen": len(clean)}
+            return
+        if action == "clipboard_pull":
+            text, digest = self.clipboard.pull_pc_clipboard()
+            self._last_cmd_extra = {"clipText": text, "clipHash": digest}
+            return
+        if action == "device_info":
+            if isinstance(value, dict) and self.device_resolver is not None:
+                prof = self.device_resolver(
+                    model=str(value.get("model", "")),
+                    manufacturer=str(value.get("manufacturer", "")),
+                )
+                with self.content_lock:
+                    self._set_c(self.content, "profile_name", str(prof.get("id", "generic")))
+                self._last_cmd_extra = {"profile": prof.get("id", "generic")}
+            return
         if action == "mode" and value == "windows":
             if not (self.windows and self.windows.available):
                 raise ValueError("Build the Windows capture helper first")
@@ -448,14 +554,14 @@ class MenuService:
                     raise ValueError("Build the Windows capture helper first")
                 c.mode = value
             elif action == "cycle_format":
-                layouts = ("flat", "sbs", "ou", "sbs_immersive", "vr180", "vr360", "vr360_tb") if c.mode == "media" else ("flat", "sbs", "ou", "sbs_immersive")
+                layouts = ("flat", "sbs", "ou", "sbs_immersive", "vr180", "vr360", "vr360_tb") if c.mode == "media" else ("flat", "sbs", "ou", "sbs_immersive", "ultrawide")
                 current = c.media_layout if c.mode == "media" else c.desktop_layout
                 selected = layouts[(layouts.index(current) + 1) % len(layouts)] if current in layouts else layouts[0]
                 if c.mode == "media": c.media_layout = selected
                 else: c.desktop_layout = selected
             elif action == "format":
                 if value not in FORMATS: raise ValueError("Unsupported format")
-                if c.mode == "desktop" and value not in ("flat", "sbs", "ou", "sbs_immersive"):
+                if c.mode == "desktop" and value not in ("flat", "sbs", "ou", "sbs_immersive", "ultrawide"):
                     raise ValueError("Format requires media mode")
                 if c.mode == "media": c.media_layout = value
                 else: c.desktop_layout = value
@@ -514,6 +620,15 @@ class MenuService:
                 if not isinstance(value, bool):
                     raise ValueError("Expected a switch")
                 self._set_c(c, "depth_card_enabled", value)
+            elif action == "spatial_audio":
+                if not isinstance(value, bool):
+                    raise ValueError("Expected a switch")
+                self._set_c(c, "spatial_audio", value)
+            elif action == "audio_output":
+                out_mode = str(value or "").strip().lower()
+                if out_mode not in ("pc", "phone", "both"):
+                    raise ValueError("Audio output must be pc, phone, or both")
+                self._set_c(c, "audio_output", out_mode)
             elif action == "recenter":
                 c.sv_recenter_seq += 1
                 c.recenter_6dof_req = True

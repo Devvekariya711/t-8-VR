@@ -432,9 +432,25 @@ object P0Screens {
                     }.apply { xDeg = +16.0f; yDeg = rowY[2]; wDeg = 30.4f; hDeg = 5.0f },
                 )
                 widgets.add(
+                    ListRowWidget(
+                        "st:lens_preset",
+                        "Lens Profile",
+                        "eye",
+                        if (snap.lensPreset == "aspheric_42mm") "42mm Aspheric" else "JioDive Stock",
+                        trailingChevron = false,
+                    ) {
+                        onEvent(MenuEvent.CycleLensPreset)
+                    }.apply { xDeg = -16.0f; yDeg = rowY[3]; wDeg = 30.4f; hDeg = 5.0f },
+                )
+                widgets.add(
+                    ToggleWidget("st:lut", "LUT Mesh Warp", "layers", snap.lutEnabled) {
+                        onEvent(MenuEvent.ToggleLut)
+                    }.apply { xDeg = +16.0f; yDeg = rowY[3]; wDeg = 30.4f; hDeg = 5.0f },
+                )
+                widgets.add(
                     ButtonWidget("st:reset", "Reset Lens Fit", "rotate-ccw", variant = ButtonVariant.DESTRUCTIVE) {
                         onEvent(MenuEvent.AskResetFit)
-                    }.apply { xDeg = 0f; yDeg = rowY[3]; wDeg = 30.4f; hDeg = 5.0f; allowDwell = false },
+                    }.apply { xDeg = 0f; yDeg = rowY[4]; wDeg = 30.4f; hDeg = 5.0f; allowDwell = false },
                 )
             }
 
@@ -492,14 +508,19 @@ object P0Screens {
             SettingsTab.SYSTEM -> {
                 val linkVal = if (snap.wifiMode) "5 GHz Wi-Fi" else "USB Cable"
                 widgets.add(
-                    ListRowWidget("st:link", "Connection Transport", if (snap.wifiMode) "wifi" else "usb", linkVal, trailingChevron = false) {
+                    ListRowWidget("st:link", "Transport", if (snap.wifiMode) "wifi" else "usb", linkVal, trailingChevron = false) {
                         onEvent(MenuEvent.ToggleLink)
-                    }.apply { xDeg = -9.6f; yDeg = rowY[0]; wDeg = 43.2f; hDeg = 5.0f },
+                    }.apply { xDeg = -16.0f; yDeg = rowY[0]; wDeg = 30.4f; hDeg = 5.0f },
+                )
+                widgets.add(
+                    ButtonWidget("st:clip", "Sync Clip", "layers", variant = ButtonVariant.SECONDARY) {
+                        onEvent(MenuEvent.SyncClipboard(true))
+                    }.apply { xDeg = +7.5f; yDeg = rowY[0]; wDeg = 13.4f; hDeg = 5.0f },
                 )
                 widgets.add(
                     ButtonWidget("st:setup", "Setup", "smartphone", variant = ButtonVariant.ACCENT) {
                         onEvent(MenuEvent.OpenPhoneSetup)
-                    }.apply { xDeg = +22.4f; yDeg = rowY[0]; wDeg = 17.6f; hDeg = 5.0f },
+                    }.apply { xDeg = +23.2f; yDeg = rowY[0]; wDeg = 16.0f; hDeg = 5.0f },
                 )
                 defFocus = "st:dwell"
 
@@ -528,11 +549,36 @@ object P0Screens {
                         onEvent(MenuEvent.ToggleHaptics)
                     }.apply { xDeg = -16.0f; yDeg = rowY[3]; wDeg = 30.4f; hDeg = 5.0f },
                 )
+                val recLabel = if (snap.recording) {
+                    String.format(Locale.US, "Stop Rec %ds", snap.recordSec.roundToInt())
+                } else {
+                    "Record Clip"
+                }
+                widgets.add(
+                    ToggleWidget("st:rec", recLabel, "film", snap.recording) {
+                        onEvent(MenuEvent.ToggleRecord)
+                    }.apply { xDeg = +16.0f; yDeg = rowY[3]; wDeg = 30.4f; hDeg = 5.0f },
+                )
+                widgets.add(
+                    ToggleWidget("st:spatial_audio", "3D Spatial Audio", "volume-2", snap.spatialAudio) {
+                        onEvent(MenuEvent.ToggleSpatialAudio)
+                    }.apply { xDeg = -16.0f; yDeg = rowY[4]; wDeg = 30.4f; hDeg = 5.0f },
+                )
+                val audioOutLabel = when (snap.audioOutput) {
+                    "phone" -> "Phone"
+                    "both" -> "Both"
+                    else -> "PC"
+                }
+                widgets.add(
+                    ListRowWidget("st:audio_out", "Audio Out", "volume-2", audioOutLabel, trailingChevron = false) {
+                        onEvent(MenuEvent.CycleAudioOutput)
+                    }.apply { xDeg = +16.0f; yDeg = rowY[4]; wDeg = 30.4f; hDeg = 5.0f },
+                )
                 extraChrome.add { ctx ->
                     emitLabel(
                         ctx,
-                        String.format(Locale.US, "t-8-VR %s · GL ES 3.0 · %.0f px/deg", snap.versionName, ctx.tokens.pxPerDeg),
-                        +16.0f, rowY[3], ctx.tokens.deg.textSmall, false, 30f, 1f, 1f, 1f, ctx.tokens.color.text2, maxChars = 48,
+                        String.format(Locale.US, "t-8-VR %s · %.1fms · %.0f px/deg", snap.versionName, snap.clockRttMs, ctx.tokens.pxPerDeg),
+                        0f, pDeg - 21.8f, ctx.tokens.deg.textSmall, false, 56f, 1f, 1f, 1f, ctx.tokens.color.text2, maxChars = 48,
                     )
                 }
             }
@@ -606,20 +652,32 @@ object P0Screens {
         }
 
         val footY = pDeg - 14.0f
+        val fXs = floatArrayOf(-24f, -8f, +8f, +24f)
         widgets.add(
-            ButtonWidget("md:mediactrl", "Media Controls", "play", variant = ButtonVariant.ACCENT) {
+            ButtonWidget("md:mediactrl", "Media", "play", variant = ButtonVariant.ACCENT) {
                 onEvent(MenuEvent.OpenScreen(ScreenId.MEDIA_CONTROLS))
-            }.apply { xDeg = -21.4f; yDeg = footY; wDeg = 19.6f; hDeg = 4.8f },
+            }.apply { xDeg = fXs[0]; yDeg = footY; wDeg = 14.4f; hDeg = 4.8f },
         )
         widgets.add(
-            ButtonWidget("md:winmgr", "Manage Windows", "app-window", variant = ButtonVariant.SECONDARY) {
+            ButtonWidget("md:winmgr", "Windows", "app-window", variant = ButtonVariant.SECONDARY) {
                 onEvent(MenuEvent.OpenScreen(ScreenId.WINDOWS_MANAGER))
-            }.apply { xDeg = 0f; yDeg = footY; wDeg = 19.6f; hDeg = 4.8f },
+            }.apply { xDeg = fXs[1]; yDeg = footY; wDeg = 14.4f; hDeg = 4.8f },
         )
         widgets.add(
-            ButtonWidget("md:gaze", if (snap.pcGazeEnabled) "Gaze Mouse: ON" else "Gaze Mouse: OFF", "hand", variant = ButtonVariant.SECONDARY) {
+            ButtonWidget(
+                "md:ultrawide",
+                "Ultrawide",
+                "monitor",
+                selected = snap.pcFormat == "ultrawide",
+                variant = ButtonVariant.SECONDARY,
+            ) {
+                onEvent(MenuEvent.ToggleUltrawide)
+            }.apply { xDeg = fXs[2]; yDeg = footY; wDeg = 14.4f; hDeg = 4.8f },
+        )
+        widgets.add(
+            ButtonWidget("md:gaze", if (snap.pcGazeEnabled) "Gaze: ON" else "Gaze: OFF", "hand", selected = snap.pcGazeEnabled, variant = ButtonVariant.SECONDARY) {
                 onEvent(MenuEvent.ToggleGazeMouse)
-            }.apply { xDeg = +21.4f; yDeg = footY; wDeg = 19.6f; hDeg = 4.8f },
+            }.apply { xDeg = fXs[3]; yDeg = footY; wDeg = 14.4f; hDeg = 4.8f },
         )
 
         return BuiltScreen(panelW, panelH, pDeg, widgets, "md:${snap.pcMode}") { ctx ->

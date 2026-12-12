@@ -29,6 +29,8 @@ class NetClient(
     private val onCalibrationReceived: (CalibrationPacket) -> Unit,
     private val onAuthRequired: ((rejected: Boolean) -> Unit)? = null,
     private val onMenuMessage: ((Int, JSONObject) -> Unit)? = null,
+    private val onAudioPacket: ((seq: Int, codecFlags: Int, payload: ByteArray) -> Unit)? = null,
+    private val onClockSync: ((offsetNs: Long, rttMs: Float) -> Unit)? = null,
 ) {
     private val running = AtomicBoolean(false)
     private var poseThread: Thread? = null
@@ -46,6 +48,8 @@ class NetClient(
     @Volatile var videoConnected = false
     @Volatile var streamMbps = 0f
     @Volatile var jitterMs = 0f
+    @Volatile var syncRttMs = 0f
+    @Volatile var clockOffsetNs = 0L
     @Volatile var statusHint = "Connecting..."
     @Volatile var authNeeded = false
     @Volatile var menuReady = false
@@ -276,6 +280,24 @@ class NetClient(
                                 prefix.copyInto(packet)
                                 dis.readFully(packet, 4, packet.size - 4)
                                 Protocol.unpackCalibration(packet)?.let(onCalibrationReceived)
+                            } else if (magic == Protocol.SYNC_MAGIC) {
+                                val rem = ByteArray(Protocol.SYNC_PACKET_BYTES - 4)
+                                dis.readFully(rem)
+                                val sb = ByteBuffer.wrap(rem).order(ByteOrder.LITTLE_ENDIAN)
+                                @Suppress("UNUSED_VARIABLE")
+                                val syncSeq = sb.int
+                                val t1 = sb.long
+                                val t2 = sb.long
+                                val t3 = sb.long
+                                val t4 = System.nanoTime()
+                                if (t1 > 0L && t2 > 0L && t3 >= t2 && t4 >= t1) {
+                                    val rttNs = (t4 - t1 - (t3 - t2)).coerceAtLeast(0L)
+                                    val rtt = rttNs / 1_000_000f
+                                    val off = ((t2 - t1) + (t3 - t4)) / 2L
+                                    syncRttMs = if (syncRttMs <= 0f) rtt else (syncRttMs * 0.8f + rtt * 0.2f)
+                                    clockOffsetNs = off
+                                    onClockSync?.invoke(off, syncRttMs)
+                                }
                             } else if (magic == MenuWire.MAGIC) {
                                 val version = dis.readUnsignedByte()
                                 val kind = dis.readUnsignedByte()
@@ -294,6 +316,9 @@ class NetClient(
                 }, "NetCalibReadThread").apply { start() }
 
                 var lastPoseTxNs = 0L
+                var lastSyncTxNs = 0L
+                var syncSeq = 1
+                val syncRaw = ByteArray(Protocol.SYNC_PACKET_BYTES)
                 val flushedInputs = ArrayList<ByteArray>(4)
                 while (running.get()) {
                     var sendPose = false
@@ -350,6 +375,12 @@ class NetClient(
                     }
                     for (inPkt in flushedInputs) out.write(inPkt)
                     menuPacket?.let { out.write(it) }
+                    val nowSyncNs = System.nanoTime()
+                    if (nowSyncNs - lastSyncTxNs >= 500_000_000L) {
+                        lastSyncTxNs = nowSyncNs
+                        Protocol.packClockSync(syncRaw, syncSeq++, nowSyncNs)
+                        out.write(syncRaw)
+                    }
                 }
             } catch (_: Exception) {
                 poseConnected = false
@@ -397,6 +428,10 @@ class NetClient(
                 onVideoReconnect()
 
                 val dis = DataInputStream(sock.getInputStream())
+                val magicBytes = ByteArray(4)
+                val magicBuf = ByteBuffer.wrap(magicBytes).order(ByteOrder.LITTLE_ENDIAN)
+                val audioHdrBytes = ByteArray(12)
+                val audioHdrBuf = ByteBuffer.wrap(audioHdrBytes).order(ByteOrder.LITTLE_ENDIAN)
                 var bwStartNs = System.nanoTime()
                 var bwBytes = 0L
                 var prevRecvNs = 0L
@@ -404,12 +439,29 @@ class NetClient(
                 var firstFrameSeen = false
 
                 while (running.get()) {
-                    dis.readFully(hdrBytes)
-                    hdrBuf.position(0)
-                    val magic = hdrBuf.int
+                    dis.readFully(magicBytes)
+                    magicBuf.position(0)
+                    val magic = magicBuf.int
+                    if (magic == Protocol.AUDIO_MAGIC) {
+                        dis.readFully(audioHdrBytes)
+                        audioHdrBuf.position(0)
+                        val seq = audioHdrBuf.int
+                        val codecFlags = audioHdrBuf.int
+                        val payloadLen = audioHdrBuf.int
+                        if (payloadLen <= 0 || payloadLen > 65536) {
+                            throw IOException("Invalid audio payload length: $payloadLen")
+                        }
+                        val payload = ByteArray(payloadLen)
+                        dis.readFully(payload)
+                        bwBytes += (Protocol.AUDIO_HEADER_BYTES + payloadLen).toLong()
+                        onAudioPacket?.invoke(seq, codecFlags, payload)
+                        continue
+                    }
                     if (magic != Protocol.VIDEO_MAGIC) {
                         throw IOException("Desynced magic: 0x${magic.toString(16)}")
                     }
+                    dis.readFully(hdrBytes, 4, Protocol.FRAME_HEADER_BYTES - 4)
+                    hdrBuf.position(4)
                     if (!firstFrameSeen) {
                         firstFrameSeen = true
                         videoConnected = true

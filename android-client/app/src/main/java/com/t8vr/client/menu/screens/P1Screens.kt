@@ -32,7 +32,7 @@ object P1Screens {
     const val CATALOG_PAGE_SIZE = 6
 
     const val WINDOWS_PANEL_W = 68.0f
-    const val WINDOWS_PANEL_H = 43.0f
+    const val WINDOWS_PANEL_H = 49.0f
     const val WINDOWS_PITCH_DEG = -4.0f
 
     private val CARD_XS = floatArrayOf(-21.4f, 0.0f, +21.4f)
@@ -360,10 +360,11 @@ object P1Screens {
             val rect = windowSlotRect(i, pDeg)
             val hasWin = slotState.id.isNotEmpty() || slotState.title.isNotEmpty()
             val scalePct = (slotState.scale * 100f).roundToInt().coerceIn(75, 125)
+            val yawDegInt = slotState.yaw.roundToInt()
             val shapeStr = if (slotState.curved) "Curved" else "Flat"
             val title = if (slotState.title.isNotEmpty()) slotState.title else "Empty"
             val sub = if (hasWin) {
-                "${slotYawLabel(i)} · $scalePct% · $shapeStr"
+                "${slotShortName(i)} ${yawDegInt}° · $scalePct% · $shapeStr"
             } else {
                 "${slotYawLabel(i)} · Empty"
             }
@@ -433,7 +434,7 @@ object P1Screens {
         }
 
         // Action Row B: Scale Stepper (75-125%) + Curved/Flat toggle
-        val rowBY = pDeg - 5.2f
+        val rowBY = pDeg - 5.0f
         val selScalePct = (selSlot.scale * 100f).roundToInt().coerceIn(75, 125)
         val (scaleWidgets, scaleChrome) = P0Screens.buildStepperPair(
             idPrefix = "wm:scale",
@@ -442,7 +443,7 @@ object P1Screens {
             cx = -16.0f,
             cy = rowBY,
             w = 30.4f,
-            h = 5.2f,
+            h = 5.0f,
             onDec = {
                 onEvent(MenuEvent.WindowOp(selectedIdx, "scale", stepWindowScale(selSlot.scale, -0.05f)))
             },
@@ -466,13 +467,13 @@ object P1Screens {
                 xDeg = +16.0f
                 yDeg = rowBY
                 wDeg = 30.4f
-                hDeg = 5.2f
+                hDeg = 5.0f
                 enabled = canControl && selAssigned
             },
         )
 
         // Action Row C: Swap with the other two slots
-        val rowCY = pDeg - 11.8f
+        val rowCY = pDeg - 10.8f
         val otherSlots = (0..2).filter { it != selectedIdx }
         widgets.add(
             ButtonWidget("wm:swap:${otherSlots[0]}", "Swap with ${slotShortName(otherSlots[0])}", "refresh-cw", variant = ButtonVariant.SECONDARY) {
@@ -481,7 +482,7 @@ object P1Screens {
                 xDeg = -16.0f
                 yDeg = rowCY
                 wDeg = 30.4f
-                hDeg = 4.6f
+                hDeg = 4.4f
                 enabled = canControl && selAssigned
             },
         )
@@ -492,18 +493,54 @@ object P1Screens {
                 xDeg = +16.0f
                 yDeg = rowCY
                 wDeg = 30.4f
-                hDeg = 4.6f
+                hDeg = 4.4f
                 enabled = canControl && selAssigned
             },
         )
 
+        // Action Row D: Freeform spatial positioning (Place Here, Panorama 3x, Reset Layout)
+        val rowDY = pDeg - 16.0f
+        widgets.add(
+            ButtonWidget("wm:place", "Place Here", "compass", variant = ButtonVariant.SECONDARY) {
+                onEvent(MenuEvent.WindowOp(selectedIdx, "move_to_gaze"))
+            }.apply {
+                xDeg = -21.4f
+                yDeg = rowDY
+                wDeg = 19.6f
+                hDeg = 4.2f
+                enabled = canControl && selAssigned
+            },
+        )
+        widgets.add(
+            ButtonWidget("wm:pano", "Panorama 3x", "layers", variant = ButtonVariant.SECONDARY) {
+                onEvent(MenuEvent.WindowOp(selectedIdx, "preset_panorama"))
+            }.apply {
+                xDeg = 0f
+                yDeg = rowDY
+                wDeg = 19.6f
+                hDeg = 4.2f
+                enabled = canControl
+            },
+        )
+        widgets.add(
+            ButtonWidget("wm:resetpos", "Reset Pos", "rotate-ccw", variant = ButtonVariant.SECONDARY) {
+                onEvent(MenuEvent.WindowOp(selectedIdx, "reset_layout"))
+            }.apply {
+                xDeg = +21.4f
+                yDeg = rowDY
+                wDeg = 19.6f
+                hDeg = 4.2f
+                enabled = canControl
+            },
+        )
+
         // Footer: Activate Windows Mode if not already active
-        val footY = pDeg - 17.6f
+        val footY = pDeg - 21.2f
         if (snap.pcMode != "windows" && canControl) {
             widgets.add(
                 ButtonWidget("wm:activate", "Switch to Window Displays Mode", "app-window", variant = ButtonVariant.PRIMARY) {
                     onEvent(MenuEvent.SetMode("windows"))
-                }.apply { xDeg = 0f; yDeg = footY; wDeg = 42.0f; hDeg = 4.4f },
+                }.apply { xDeg = 0f; yDeg = footY; wDeg = 42.0f; hDeg = 4.2f },
             )
         }
 

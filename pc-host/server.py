@@ -25,6 +25,10 @@ from media_session import MediaSession
 from nvenc_encoder import NvencZeroLatencyEncoder
 from opentrack_bridge import OpenTrackSender
 from adaptive_quality import AdaptiveQuality
+from clipboard_sync import ClipboardSyncService
+from clip_recorder import ClipRecorder
+from clock_sync import ClockSyncEstimator
+from device_profiles import resolve_device_profile
 from skybox_env import SkyboxLoader
 from menu_protocol import ControlChannel, MessageReader, INPUT_ACTION_MENU_HELLO, MENU_MAGIC
 from menu_service import MenuService
@@ -61,14 +65,18 @@ from protocol import (
     POSE_MAGIC,
     POSE_PORT,
     POSE_STRUCT,
+    SYNC_MAGIC,
     VIDEO_PORT,
     CalibrationPacket,
+    ClockSyncPacket,
     InputPacket,
     PosePacket,
     VideoFrameHeader,
     quat_normalize,
 )
+from spatial_audio import BinauralAudioMixer
 from spectator_mirror import SpectatorMirror
+from wasapi_capture import AudioRouter, MultiSourceWasapiManager, get_hwnd_pid
 from steamvr_bridge import (
     SV_BTN_A,
     SV_BTN_GRIP,
@@ -134,7 +142,7 @@ class CalibState:
         return flags
 
 
-DESKTOP_LAYOUTS = ("flat", "sbs", "ou", "sbs_immersive")
+DESKTOP_LAYOUTS = ("flat", "sbs", "ou", "sbs_immersive", "ultrawide")
 
 
 @dataclass(slots=True)
@@ -174,6 +182,9 @@ class ContentState:
     menu_anchor: tuple[float, ...] = (1.0, 0.0, 0.0, 0.0)
     menu_rect: tuple[float, float, float, float] = (68.0, 42.0, -4.0, 3.2)
     subs_enabled: bool = True
+    spatial_audio: bool = True
+    audio_output: str = "pc"
+    record_requested: bool = False
     srt_path: str | None = None
     mirror_enabled: bool = False
     track_6dof: bool = False
@@ -246,6 +257,7 @@ def sync_media_subtitles(
 
 def apply_projection_layout(renderer: StereoTestRenderer, mode: str, layout: str) -> None:
     """Configure `StereoTestRenderer` projection geometry & stereo mapping for active Phase 3/5 mode."""
+    renderer.ultrawide_desktop = (mode == "desktop" and layout == "ultrawide")
     if mode == "scene":
         renderer.content_mode = "scene"
         return
@@ -266,7 +278,7 @@ def apply_projection_layout(renderer: StereoTestRenderer, mode: str, layout: str
         }[layout]
         return
     renderer.content_mode = "cinema"
-    renderer.cinema_stereo = {"flat": 0, "sbs": 1, "ou": 2}.get(layout, 0)
+    renderer.cinema_stereo = {"flat": 0, "sbs": 1, "ou": 2, "ultrawide": 0}.get(layout, 0)
 
 
 def load_calib(path: Path = CALIB_PATH) -> CalibState:
@@ -711,6 +723,16 @@ def _serve_pose_connection(
                 elif magic == POSE_MAGIC:
                     latest_pose = PosePacket.unpack(raw_pkt)
                     pose_pkts += 1
+                elif magic == SYNC_MAGIC:
+                    sync_req = ClockSyncPacket.unpack(raw_pkt)
+                    t2_ns = time.perf_counter_ns()
+                    reply = ClockSyncPacket(
+                        seq=sync_req.seq,
+                        t1_client_ns=sync_req.t1_client_ns,
+                        t2_host_ns=t2_ns,
+                        t3_host_ns=time.perf_counter_ns(),
+                    ).pack()
+                    conn.sendall(reply)
                 elif menu_negotiated and menu_service is not None:
                     menu_service.receive(conn, magic, raw_pkt)
                 else:
@@ -1376,13 +1398,23 @@ def run_server(
     pose_sock_holder: dict[str, socket.socket | None] = {"sock": None}
     client_lock = threading.Lock()
     client_holder: dict[str, socket.socket | None] = {"sock": None}
+    video_tx_lock = threading.Lock()
     force_idr_ev = threading.Event()
     stop_ev = threading.Event()
     from window_capture import WindowManager
     windows = WindowManager()
     quality = AdaptiveQuality(bitrate_mbps, is_wifi)
-    menu = MenuService(content, content_lock, calib, calib_lock, save_calib, gaze,
-                       opentrack, stop_ev, quality, windows=windows)
+    clock_sync = ClockSyncEstimator()
+    clipboard_sync = ClipboardSyncService()
+    clip_recorder = ClipRecorder()
+    menu = MenuService(
+        content, content_lock, calib, calib_lock, save_calib, gaze,
+        opentrack, stop_ev, quality, windows=windows,
+        clipboard=clipboard_sync, recorder=clip_recorder,
+        device_resolver=resolve_device_profile, clock_sync=clock_sync,
+    )
+    last_broadcast_calib_seq = calib.seq
+    was_recording = False
     cfg_skybox = str(menu.library.config.get("skybox", "") or "").strip()
     if cfg_skybox:
         p_sky = Path(cfg_skybox).expanduser()
@@ -1438,6 +1470,8 @@ def run_server(
             t_e0 = time.perf_counter()
             payload, is_key = encoder.encode_buffers(slot.y_buf, slot.uv_buf, force_idr=need_idr)
             t_e1 = time.perf_counter()
+            if payload and clip_recorder.active:
+                clip_recorder.submit_packet(payload, is_key)
 
             with content_lock:
                 want_mirror_enc = content.mirror_enabled
@@ -1460,7 +1494,8 @@ def run_server(
                 ).pack()
                 t_tx0 = time.perf_counter()
                 try:
-                    v_sock.sendall(hdr + payload)
+                    with video_tx_lock:
+                        v_sock.sendall(hdr + payload)
                     tx_ms = (time.perf_counter() - t_tx0) * 1000.0
                 except OSError as exc:
                     with client_lock:
@@ -1549,7 +1584,33 @@ def run_server(
 
     frame_period = 1.0 / float(fps)
     capturer: DesktopCapturer | None = None
-    media_player = MediaSession()
+    audio_mixer = BinauralAudioMixer()
+    wasapi_mgr = MultiSourceWasapiManager(audio_mixer)
+
+    def _get_audio_pose() -> tuple[float, float, float, float]:
+        with pose_lock:
+            return (pose.qw, pose.qx, pose.qy, pose.qz)
+
+    def _send_audio_bytes(pkt_bytes: bytes) -> bool:
+        with client_lock:
+            v_sock = client_holder["sock"]
+        if v_sock is None:
+            return False
+        try:
+            with video_tx_lock:
+                v_sock.sendall(pkt_bytes)
+            return True
+        except OSError:
+            return False
+
+    audio_router = AudioRouter(
+        mixer=audio_mixer,
+        wasapi_mgr=wasapi_mgr,
+        pose_getter=_get_audio_pose,
+        send_packet=_send_audio_bytes,
+        use_adpcm=is_wifi,
+    )
+    media_player = MediaSession(audio_mixer=audio_mixer)
     media_source = object()
     media_format = ""
     media_was_active = False
@@ -1604,6 +1665,26 @@ def run_server(
             with calib_lock:
                 renderer.ipd_m = calib.cam_ipd_mm * 0.001
                 renderer.set_fov_y(calib.render_fov_deg)
+                if calib.seq != last_broadcast_calib_seq:
+                    last_broadcast_calib_seq = calib.seq
+                    c_pkt = CalibrationPacket(
+                        seq=calib.seq,
+                        screen_ipd_mm=calib.screen_ipd_mm,
+                        zoom=calib.zoom,
+                        k1=calib.k1,
+                        k2=calib.k2,
+                        cam_ipd_mm=calib.cam_ipd_mm,
+                        render_fov_deg=calib.render_fov_deg,
+                        view_fov_deg=calib.view_fov_deg,
+                        ca_offset=calib.ca_offset,
+                        action_flags=calib.build_action_flags(0),
+                    ).pack()
+                    p_sock = pose_sock_holder["sock"]
+                    if p_sock is not None:
+                        try:
+                            p_sock.sendall(c_pkt)
+                        except OSError:
+                            pass
 
             with content_lock:
                 cur_mode = content.mode
@@ -1645,6 +1726,18 @@ def run_server(
                 content.play_requested = None
                 requested_media = content.media_path
                 requested_layout = content.media_layout
+
+                want_record = bool(getattr(content, "record_requested", False))
+            if want_record and not was_recording:
+                out_clip = clip_recorder.start(codec=codec, width=width, height=height, fps=fps)
+                force_idr_ev.set()
+                was_recording = True
+                print(f"[record] capturing {width}x{height}@{fps} {codec} -> {out_clip}")
+            elif not want_record and was_recording:
+                saved = clip_recorder.stop()
+                was_recording = False
+                if saved:
+                    print(f"[record] saved clip -> {saved}")
 
             if want_mirror and not spectator_mirror.is_open:
                 if spectator_mirror.start():
@@ -1715,6 +1808,36 @@ def run_server(
             elif renderer.peek_active:
                 renderer.clear_peek()
 
+            if cur_mode == "windows":
+                w_targets: dict[str, tuple[int, float, float, float]] = {}
+                for slot_s in windows.snapshot():
+                    sid = str(slot_s.get("id", "") or "")
+                    if sid:
+                        pid = int(slot_s.get("pid") or 0)
+                        if pid <= 0:
+                            try:
+                                pid = get_hwnd_pid(int(sid, 16) if sid.startswith("0x") else int(sid))
+                            except Exception:
+                                pid = 0
+                        if pid > 0:
+                            w_targets[f"slot_{slot_s['slot']}"] = (
+                                pid,
+                                float(slot_s.get("yaw", 0.0)),
+                                float(slot_s.get("pitch", 0.0)),
+                                1.0,
+                            )
+                if not w_targets:
+                    w_targets["desktop"] = (0, 0.0, 0.0, 1.0)
+            else:
+                w_targets = {"desktop": (0, 0.0, 0.0, 1.0)}
+            with content_lock:
+                audio_router.configure(
+                    mode=cur_mode,
+                    spatial_enabled=content.spatial_audio,
+                    audio_output=content.audio_output,
+                    use_adpcm=is_wifi,
+                    targets=w_targets,
+                )
             if cur_mode == "desktop":
                 if capturer is None:
                     capturer = DesktopCapturer(
@@ -1733,10 +1856,12 @@ def run_server(
                     renderer.upload_bgra(d_w, d_h, d_bytes)
                     last_desk_seq = d_seq
                 apply_projection_layout(renderer, "desktop", desk_layout)
+                g_arc = max(renderer.screen_arc_deg, 132.0) if (renderer.ultrawide_desktop and renderer.cinema_stereo == 0) else renderer.screen_arc_deg
+                g_dist = min(renderer.screen_distance_m, 2.05) if (renderer.ultrawide_desktop and renderer.cinema_stereo == 0) else renderer.screen_distance_m
                 hit = gaze.update_gaze(
                     (qw, qx, qy, qz),
-                    renderer.screen_arc_deg,
-                    renderer.screen_distance_m,
+                    g_arc,
+                    g_dist,
                     renderer.src_aspect,
                     renderer.cinema_stereo,
                     follow_cursor=gaze_follow and not kb_open,
@@ -1893,6 +2018,8 @@ def run_server(
             capturer.stop()
         if media_player is not None:
             media_player.close()
+        clip_recorder.stop()
+        audio_router.stop()
         skybox_loader.close()
         spectator_mirror.stop()
         webcam_svc.stop()

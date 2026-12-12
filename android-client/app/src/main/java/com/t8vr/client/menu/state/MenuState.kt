@@ -56,6 +56,9 @@ data class WindowSlotState(
     val title: String = "",
     val scale: Float = 1.0f,
     val curved: Boolean = true,
+    val yaw: Float = 0f,
+    val pitch: Float = 0f,
+    val distance: Float = 2.2f,
 )
 
 fun defaultWindowSlots(): List<WindowSlotState> = listOf(
@@ -125,6 +128,13 @@ data class MenuSnapshot(
     val catalogTotal: Int = 0,
     val catalogLoading: Boolean = false,
     val catalogError: String = "",
+    val spatialAudio: Boolean = true,
+    val audioOutput: String = "pc",
+    val recording: Boolean = false,
+    val recordSec: Float = 0f,
+    val lensPreset: String = "jiodive_stock",
+    val lutEnabled: Boolean = false,
+    val clockRttMs: Float = 0f,
     val versionName: String = "0.1.0",
 )
 
@@ -185,6 +195,13 @@ sealed class MenuEvent {
     data class StepMedia(val delta: Int) : MenuEvent()
     data object ToggleDepthCard : MenuEvent()
     data class OpenMediaGallery(val filter: String = "image") : MenuEvent()
+    data object ToggleSpatialAudio : MenuEvent()
+    data object CycleAudioOutput : MenuEvent()
+    data object ToggleRecord : MenuEvent()
+    data object CycleLensPreset : MenuEvent()
+    data object ToggleLut : MenuEvent()
+    data object ToggleUltrawide : MenuEvent()
+    data class SyncClipboard(val toPc: Boolean = true) : MenuEvent()
     data object DismissToast : MenuEvent()
     data object DismissDialog : MenuEvent()
 }

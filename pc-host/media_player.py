@@ -13,7 +13,7 @@ import re
 import struct
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import uuid
 import zlib
 
@@ -515,6 +515,8 @@ class MediaPlayer:
         max_edge: int | None = None,
         enable_audio: bool = True,
         cache_dir: Path | None = None,
+        audio_callback: Callable[[bytes], None] | None = None,
+        audio_flush_callback: Callable[[], None] | None = None,
     ) -> None:
         self.source = str(source) if source is not None else None
         self.requested_layout = layout
@@ -526,6 +528,8 @@ class MediaPlayer:
             self.max_edge = max(64, int(max_edge))
         self.enable_audio = enable_audio
         self.cache_dir = Path(cache_dir) if cache_dir is not None else _DEFAULT_CACHE_DIR
+        self._audio_callback = audio_callback
+        self._audio_flush_callback = audio_flush_callback
 
         self._container: av.container.InputContainer | None = None
         self._stream: av.video.stream.VideoStream | None = None
@@ -691,7 +695,8 @@ class MediaPlayer:
             self._audio_stream.thread_type = "AUTO"
             self._audio_iter = self._audio_container.decode(audio=0)
             self._resampler = av.AudioResampler(format="s16", layout="stereo", rate=48000)
-            self._audio_sink = WaveOutAudioSink(sample_rate=48000, channels=2) if self.enable_audio else None
+            use_direct_sink = self.enable_audio and (self._audio_callback is None)
+            self._audio_sink = WaveOutAudioSink(sample_rate=48000, channels=2) if use_direct_sink else None
             self.has_audio = True
             if self.duration_sec <= 0.0 and self._audio_stream.duration and self._audio_stream.time_base:
                 self.duration_sec = float(self._audio_stream.duration * self._audio_stream.time_base)
@@ -745,8 +750,11 @@ class MediaPlayer:
             self._pending_audio = None
             self.audio_pts_sec = apts
             self.decoded_audio_bytes += len(pcm)
-            if self._audio_sink is not None and not self.paused:
-                self._audio_sink.write_pcm(pcm)
+            if not self.paused:
+                if self._audio_callback is not None:
+                    self._audio_callback(pcm)
+                elif self._audio_sink is not None:
+                    self._audio_sink.write_pcm(pcm)
 
     def _finalize_video_frame(self, frame: av.VideoFrame, pts: float) -> None:
         self.current_pts_sec = pts
@@ -802,6 +810,8 @@ class MediaPlayer:
             self._pending_audio = None
             if self._audio_sink is not None:
                 self._audio_sink.flush()
+            if self._audio_flush_callback is not None:
+                self._audio_flush_callback()
             self._container.seek(0)
             self._decode_iter = self._container.decode(video=0)
             if self._audio_container is not None:
@@ -860,6 +870,8 @@ class MediaPlayer:
         self.paused = not self.paused
         if self._audio_sink is not None:
             self._audio_sink.pause(self.paused)
+        if self.paused and self._audio_flush_callback is not None:
+            self._audio_flush_callback()
         if not self.paused and self._latest is not None:
             self._pts_origin = self._latest.pts_sec
             self._wall_origin = time.perf_counter()
@@ -920,6 +932,8 @@ class MediaPlayer:
         if self._audio_sink is not None:
             self._audio_sink.close()
             self._audio_sink = None
+        if self._audio_flush_callback is not None:
+            self._audio_flush_callback()
         if self._audio_container is not None:
             try:
                 self._audio_container.close()

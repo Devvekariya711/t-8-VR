@@ -2,6 +2,8 @@ package com.t8vr.client
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
@@ -72,6 +74,7 @@ class MainActivity : Activity() {
     private val metaRing = FrameMetaRing(256)
 
     @Volatile private var decoder: VideoDecoder? = null
+    private var phoneAudioSink: PhoneAudioSink? = null
     @Volatile private var poseConnected = false
     @Volatile private var videoConnected = false
 
@@ -165,6 +168,10 @@ class MainActivity : Activity() {
     private var uiHapticsEnabled = true
     private var uiBrightness = 0.35f
     private var breakIntervalMin = 20
+    private var spatialAudioEnabled = true
+    private var audioOutputMode = "pc"
+    private var lutEnabled = false
+    private var lensPresetId = "jiodive_stock"
     private var pendingModeRequested: String? = null
     private var uiDwellMs = 850L
     private var lastBatteryPct = 100
@@ -307,6 +314,12 @@ class MainActivity : Activity() {
             onVideoReconnect = { decoder?.resetWaitForKeyframe() },
             onCalibrationReceived = { pkt -> applyRemoteCalibration(pkt) },
             onMenuMessage = { kind, value -> uiHandler.post { handleMenuMessage(kind, value) } },
+            onAudioPacket = { _seq, codecFlags, payload -> phoneAudioSink?.submitPacket(codecFlags, payload) },
+            onClockSync = { _offsetNs, rttMs ->
+                if (::renderer.isInitialized) {
+                    renderer.predictLeadSec = ((rttMs * 0.45f) + 4.0f).coerceIn(3f, 18f) * 0.001f
+                }
+            },
             onAuthRequired = { rejected ->
                 uiHandler.post {
                     showCalibToast(if (rejected) "Wrong Wi-Fi Pair Code" else "Enter PC Wi-Fi Pair Code")
@@ -350,6 +363,7 @@ class MainActivity : Activity() {
         applyIntentOverrides()
         imuTracker.reclineEnabled = reclineMode
         soundEngine.enabled = uiSoundsEnabled
+        phoneAudioSink = PhoneAudioSink().apply { start() }
 
         uiSoundPool = UiSoundPool(this).apply {
             soundsEnabled = uiSoundsEnabled
@@ -645,6 +659,7 @@ class MainActivity : Activity() {
         uiDwellMs = prefs.getLong("ui_dwell_ms", 850L).coerceIn(450L, 1500L)
         if (::imuTracker.isInitialized) imuTracker.reclineEnabled = reclineMode
         soundEngine.enabled = uiSoundsEnabled
+        phoneAudioSink = PhoneAudioSink().apply { start() }
         if (::uiSoundPool.isInitialized) {
             uiSoundPool.soundsEnabled = uiSoundsEnabled
             uiSoundPool.hapticsEnabled = uiHapticsEnabled
@@ -716,6 +731,7 @@ class MainActivity : Activity() {
             }
 
             saveCalibration(syncHost = false)
+            refreshGlLut()
             refreshCalibText()
             if (pkt.seq > 1) {
                 showCalibToast(
@@ -728,6 +744,17 @@ class MainActivity : Activity() {
                 )
             }
         }
+    }
+
+    private fun refreshGlLut() {
+        if (!::renderer.isInitialized) return
+        if (lutEnabled) {
+            val eyeAspect = (resources.displayMetrics.widthPixels * 0.5f / resources.displayMetrics.heightPixels.coerceAtLeast(1)).coerceIn(0.6f, 1.5f)
+            val leftPts = VrGlRenderer.generateRadialLutMesh(17, renderer.k1, renderer.k2, renderer.zoom, eyeAspect, -1f)
+            val rightPts = VrGlRenderer.generateRadialLutMesh(17, renderer.k1, renderer.k2, renderer.zoom, eyeAspect, +1f)
+            renderer.uploadLutMesh(17, leftPts, rightPts)
+        }
+        renderer.lutEnabled = lutEnabled
     }
 
     private fun nextMenuCommandId(): Int = menuCommandId.updateAndGet { if (it >= Int.MAX_VALUE - 1) 1 else it + 1 }
@@ -831,6 +858,8 @@ class MainActivity : Activity() {
             .put("batteryC", lastBatTempC.toDouble())
             .put("headroom", cachedHeadroom.toDouble())
             .put("dropped", dec?.droppedFrames ?: 0L)
+            .put("clockRttMs", netClient.syncRttMs.toDouble())
+            .put("clockOffsetNs", netClient.clockOffsetNs)
         netClient.sendMenu(MenuWire.TELEMETRY, packet)
     }
 
@@ -838,6 +867,12 @@ class MainActivity : Activity() {
         when (kind) {
             MenuWire.HELLO -> {
                 sendHostCalibration()
+                sendHostCommand(
+                    "device_info",
+                    JSONObject()
+                        .put("model", Build.MODEL ?: "")
+                        .put("manufacturer", Build.MANUFACTURER ?: ""),
+                )
                 sendCaptureLease()
                 sendHostTelemetry()
             }
@@ -857,6 +892,16 @@ class MainActivity : Activity() {
                 }
                 if (value.has("depthCard")) {
                     depthCardEnabled = value.optBoolean("depthCard", depthCardEnabled)
+                }
+                if (value.has("spatialAudio")) {
+                    spatialAudioEnabled = value.optBoolean("spatialAudio", spatialAudioEnabled)
+                }
+                if (value.has("audioOutput")) {
+                    audioOutputMode = value.optString("audioOutput", audioOutputMode)
+                    phoneAudioSink?.enabled = (audioOutputMode != "pc")
+                }
+                if (value.has("lensPreset")) {
+                    lensPresetId = value.optString("lensPreset", lensPresetId)
                 }
                 if (value.has("sceneLuminance") && ::menuRenderer.isInitialized) {
                     val lum = value.optDouble("sceneLuminance", 0.15).toFloat()
@@ -881,7 +926,21 @@ class MainActivity : Activity() {
                 syncSpatialUiSnapshot()
             }
             MenuWire.RESULT -> {
-                if (!value.optBoolean("ok", false)) {
+                if (value.optBoolean("ok", false)) {
+                    if (value.has("clipText")) {
+                        val txt = value.optString("clipText", "")
+                        if (txt.isNotEmpty()) {
+                            val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("t8vr", txt))
+                            if (::menuRenderer.isInitialized) {
+                                menuRenderer.showToast("Clipboard pulled from PC", "layers", ToastSeverity.INFO, key = "clip")
+                            }
+                        }
+                    }
+                    if (value.has("lutPath") && ::menuRenderer.isInitialized) {
+                        menuRenderer.showToast("LUT calibration saved", "layers", ToastSeverity.INFO, key = "lut")
+                    }
+                } else {
                     pendingModeRequested = null
                     val error = value.optString("error", "PC command failed")
                     if (::menuRenderer.isInitialized) {
@@ -1636,6 +1695,9 @@ class MainActivity : Activity() {
                 val title = slot.optString("title", "")
                 val scale = slot.optDouble("scale", 1.0).toFloat().coerceIn(0.75f, 1.25f)
                 val curved = slot.optBoolean("curved", true)
+                val yaw = slot.optDouble("yaw", 0.0).toFloat()
+                val pitch = slot.optDouble("pitch", 0.0).toFloat()
+                val distance = slot.optDouble("distance", 2.2).toFloat().coerceIn(1.2f, 4.0f)
                 remoteSlots.add(SpatialSystemOverlay.RemoteWindowSlot(title = title, scale = scale, curved = curved))
                 menuSlots.add(
                     WindowSlotState(
@@ -1644,6 +1706,9 @@ class MainActivity : Activity() {
                         title = title,
                         scale = scale,
                         curved = curved,
+                        yaw = yaw,
+                        pitch = pitch,
+                        distance = distance,
                     ),
                 )
             } else {
@@ -1742,6 +1807,13 @@ class MainActivity : Activity() {
                     catalogTotal = pcCatalogTotal,
                     catalogLoading = pcCatalogLoading,
                     catalogError = pcCatalogError,
+                    spatialAudio = spatialAudioEnabled,
+                    audioOutput = audioOutputMode,
+                    recording = pcState.optBoolean("recording", false),
+                    recordSec = pcState.optDouble("recordSec", 0.0).toFloat(),
+                    lensPreset = lensPresetId,
+                    lutEnabled = lutEnabled,
+                    clockRttMs = netClient.syncRttMs,
                 ),
                 nowMs,
             )
@@ -2120,6 +2192,73 @@ class MainActivity : Activity() {
                     menuRenderer.openMenu(ScreenId.HOME_MEDIA, SystemClock.uptimeMillis())
                 }
             }
+            MenuEvent.ToggleSpatialAudio -> {
+                spatialAudioEnabled = !spatialAudioEnabled
+                pcState.put("spatialAudio", spatialAudioEnabled)
+                sendHostCommand("spatial_audio", spatialAudioEnabled)
+                syncSpatialUiSnapshot()
+            }
+            MenuEvent.CycleAudioOutput -> {
+                audioOutputMode = when (audioOutputMode) {
+                    "pc" -> "phone"
+                    "phone" -> "both"
+                    else -> "pc"
+                }
+                phoneAudioSink?.enabled = (audioOutputMode != "pc")
+                pcState.put("audioOutput", audioOutputMode)
+                sendHostCommand("audio_output", audioOutputMode)
+                syncSpatialUiSnapshot()
+            }
+            MenuEvent.ToggleRecord -> {
+                val nextRec = !pcState.optBoolean("recording", false)
+                pcState.put("recording", nextRec)
+                sendHostCommand("record", nextRec)
+                if (::menuRenderer.isInitialized) {
+                    menuRenderer.showToast(
+                        if (nextRec) "Recording NVENC clip..." else "Clip saved in captures/",
+                        "film", ToastSeverity.INFO, key = "rec",
+                    )
+                }
+                syncSpatialUiSnapshot()
+            }
+            MenuEvent.CycleLensPreset -> {
+                lensPresetId = if (lensPresetId == "aspheric_42mm") "jiodive_stock" else "aspheric_42mm"
+                pcState.put("lensPreset", lensPresetId)
+                sendHostCommand("lens_preset", lensPresetId)
+                if (lutEnabled) refreshGlLut()
+                syncSpatialUiSnapshot()
+            }
+            MenuEvent.ToggleLut -> {
+                lutEnabled = !lutEnabled
+                refreshGlLut()
+                if (lutEnabled) {
+                    sendHostCommand("export_lut")
+                }
+                syncSpatialUiSnapshot()
+            }
+            MenuEvent.ToggleUltrawide -> {
+                val curFmt = pcState.optString("format", "flat")
+                val nextFmt = if (curFmt == "ultrawide") "flat" else "ultrawide"
+                pcState.put("format", nextFmt)
+                if (pcState.optString("mode", "desktop") != "desktop") {
+                    pendingModeRequested = "desktop"
+                    sendHostCommand("mode", "desktop")
+                }
+                sendHostCommand("format", nextFmt)
+                syncSpatialUiSnapshot()
+            }
+            is MenuEvent.SyncClipboard -> {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as? ClipboardManager
+                val clipText = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                if (ev.toPc && clipText.isNotBlank()) {
+                    sendHostCommand("clipboard_push", clipText.take(700))
+                    if (::menuRenderer.isInitialized) {
+                        menuRenderer.showToast("Clipboard pushed to PC", "layers", ToastSeverity.INFO, key = "clip")
+                    }
+                } else {
+                    sendHostCommand("clipboard_pull")
+                }
+            }
             MenuEvent.DismissToast -> if (::menuRenderer.isInitialized) menuRenderer.toasts.dismissCritical()
             else -> Unit
         }
@@ -2237,6 +2376,7 @@ class MainActivity : Activity() {
             SpatialSystemOverlay.Action.ToggleSounds -> {
                 uiSoundsEnabled = !uiSoundsEnabled
                 soundEngine.enabled = uiSoundsEnabled
+        phoneAudioSink = PhoneAudioSink().apply { start() }
                 saveCalibration()
                 syncSpatialUiSnapshot()
             }
@@ -2857,6 +2997,7 @@ class MainActivity : Activity() {
             it.start()
             netClient.start()
         }
+        phoneAudioSink?.start()
         uiHandler.post(telemetryTicker)
     }
 
@@ -2868,6 +3009,7 @@ class MainActivity : Activity() {
         isResumed = false
         uiHandler.removeCallbacks(telemetryTicker)
         netClient.stop()
+        phoneAudioSink?.flush()
         imuTracker.stop()
         decoder?.stop()
         glView.onPause()
@@ -2880,6 +3022,8 @@ class MainActivity : Activity() {
             val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
             displayListener?.let { dm.unregisterDisplayListener(it) }
             decoder?.stop()
+            phoneAudioSink?.release()
+            phoneAudioSink = null
             if (::renderer.isInitialized) {
                 renderer.releaseSurface()
             }

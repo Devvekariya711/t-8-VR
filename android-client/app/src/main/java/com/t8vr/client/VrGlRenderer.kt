@@ -26,6 +26,8 @@ class VrGlRenderer(
     @Volatile var atwEnabled = true
     @Volatile var lensWarpEnabled = true
     @Volatile var predictEnabled = false
+    @Volatile var predictLeadSec = 0.006f
+    @Volatile var lutEnabled = false
     @Volatile var gridEnabled = false
     @Volatile var casStrength = 0.55f
     @Volatile var softDim = 1.0f
@@ -103,6 +105,16 @@ class VrGlRenderer(
     private var uUiScaleLoc = -1
     private var uUiAlphaLoc = -1
     private var uUiParentDimLoc = -1
+    private var uLutEnabledLoc = -1
+    private var uLutGridNLoc = -1
+    private var uLutLeftTexLoc = -1
+    private var uLutRightTexLoc = -1
+
+    private val lutTexIds = IntArray(2)
+    @Volatile private var lutGridN = 0
+    @Volatile private var pendingLutGridN = 0
+    @Volatile private var pendingLutLeftBytes: ByteArray? = null
+    @Volatile private var pendingLutRightBytes: ByteArray? = null
 
     private var viewW = 2340
     private var viewH = 1080
@@ -169,6 +181,15 @@ class VrGlRenderer(
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, spatialOverlay.bitmap, 0)
         uiUploadedVersion = spatialOverlay.textureVersion
 
+        GLES30.glGenTextures(2, lutTexIds, 0)
+        for (i in 0..1) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lutTexIds[i])
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        }
+
         program = buildProgram(VERT_SRC, FRAG_SRC)
         uStMatrixLoc = GLES30.glGetUniformLocation(program, "u_st_matrix")
         uEyeIndexLoc = GLES30.glGetUniformLocation(program, "u_eye_index")
@@ -202,6 +223,10 @@ class VrGlRenderer(
         uUiScaleLoc = GLES30.glGetUniformLocation(program, "u_ui_scale")
         uUiAlphaLoc = GLES30.glGetUniformLocation(program, "u_ui_alpha")
         uUiParentDimLoc = GLES30.glGetUniformLocation(program, "u_ui_parent_dim")
+        uLutEnabledLoc = GLES30.glGetUniformLocation(program, "u_lut_enabled")
+        uLutGridNLoc = GLES30.glGetUniformLocation(program, "u_lut_grid_n")
+        uLutLeftTexLoc = GLES30.glGetUniformLocation(program, "u_lut_left")
+        uLutRightTexLoc = GLES30.glGetUniformLocation(program, "u_lut_right")
 
         menuRenderer?.initGl()
 
@@ -214,6 +239,14 @@ class VrGlRenderer(
     fun releaseSurface() {
         videoSurface?.release()
         videoSurface = null
+    }
+
+    /** Upload a per-eye bilinear LUT mesh (`pts = [su0, sv0, ...]` length `2 * gridN * gridN`). */
+    fun uploadLutMesh(gridN: Int, leftPts: FloatArray, rightPts: FloatArray) {
+        if (gridN < 3 || leftPts.size < gridN * gridN * 2 || rightPts.size < gridN * gridN * 2) return
+        pendingLutLeftBytes = encodeLutRgba8(gridN, leftPts)
+        pendingLutRightBytes = encodeLutRgba8(gridN, rightPts)
+        pendingLutGridN = gridN
     }
 
     fun openKeyboard() {
@@ -282,7 +315,7 @@ class VrGlRenderer(
 
         if (atwEnabled && meta != null) {
             if (predictEnabled) {
-                imuTracker.getPredictedPose(0.005f, nowPose)
+                imuTracker.getPredictedPose(predictLeadSec.coerceIn(0.002f, 0.025f), nowPose)
             } else {
                 imuTracker.getLatestPose(nowPose)
             }
@@ -415,6 +448,37 @@ class VrGlRenderer(
 
         val halfScreenMm = computeHalfScreenMm(physicalWidthPx, viewW, pxPerMm, renderScale)
         val centerShiftNdc = computeCenterShiftNdc(screenIpdMm, halfScreenMm)
+
+        val pendingL = pendingLutLeftBytes
+        val pendingR = pendingLutRightBytes
+        val pendingN = pendingLutGridN
+        if (pendingN >= 3 && pendingL != null && pendingR != null) {
+            pendingLutGridN = 0
+            pendingLutLeftBytes = null
+            pendingLutRightBytes = null
+            lutGridN = pendingN
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lutTexIds[0])
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, pendingN, pendingN, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, ByteBuffer.wrap(pendingL),
+            )
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lutTexIds[1])
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, pendingN, pendingN, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, ByteBuffer.wrap(pendingR),
+            )
+        }
+        val activeLut = if (lutEnabled && lutGridN >= 3) 1 else 0
+        GLES30.glUniform1i(uLutEnabledLoc, activeLut)
+        GLES30.glUniform1i(uLutGridNLoc, lutGridN)
+        if (activeLut == 1) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE4)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lutTexIds[0])
+            GLES30.glUniform1i(uLutLeftTexLoc, 4)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE5)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lutTexIds[1])
+            GLES30.glUniform1i(uLutRightTexLoc, 5)
+        }
 
         GLES30.glUniform2f(uTanRenderLoc, tanRenderX, tanRenderY)
         GLES30.glUniform2f(uTanViewLoc, tanViewX, tanViewY)
@@ -565,6 +629,46 @@ class VrGlRenderer(
             return (1.0f - (screenIpdMm / halfScreenMm.coerceAtLeast(1f))).coerceIn(-0.45f, 0.45f)
         }
 
+        /** Encode normalized `[u, v]` mesh points (mapped from `[-0.5 .. +1.5]`) into hi/lo 16-bit RGBA8 bytes. */
+        fun encodeLutRgba8(gridN: Int, pts: FloatArray): ByteArray {
+            val out = ByteArray(gridN * gridN * 4)
+            for (i in 0 until gridN * gridN) {
+                val uNorm = ((pts[i * 2] + 0.5f) * 0.5f).coerceIn(0f, 1f)
+                val vNorm = ((pts[i * 2 + 1] + 0.5f) * 0.5f).coerceIn(0f, 1f)
+                val u16 = (uNorm * 65535f + 0.5f).toInt().coerceIn(0, 65535)
+                val v16 = (vNorm * 65535f + 0.5f).toInt().coerceIn(0, 65535)
+                out[i * 4 + 0] = ((u16 ushr 8) and 0xFF).toByte()
+                out[i * 4 + 1] = (u16 and 0xFF).toByte()
+                out[i * 4 + 2] = ((v16 ushr 8) and 0xFF).toByte()
+                out[i * 4 + 3] = (v16 and 0xFF).toByte()
+            }
+            return out
+        }
+
+        /** Generate and upload default radial LUT mesh points matching optical parameters. */
+        fun generateRadialLutMesh(gridN: Int, k1: Float, k2: Float, zoom: Float, eyeAspect: Float, eyeSign: Float): FloatArray {
+            val pts = FloatArray(gridN * gridN * 2)
+            val safeZoom = zoom.coerceAtLeast(0.4f)
+            val safeAspect = eyeAspect.coerceAtLeast(0.5f)
+            val asymX = 0.006f * eyeSign
+            var idx = 0
+            for (j in 0 until gridN) {
+                val v = j.toFloat() / (gridN - 1)
+                for (i in 0 until gridN) {
+                    val u = i.toFloat() / (gridN - 1)
+                    val cu = (u - 0.5f) * 2.0f
+                    val cv = (v - 0.5f) * 2.0f
+                    val dx = (cu / safeZoom) * safeAspect + asymX
+                    val dy = cv / safeZoom
+                    val r2 = dx * dx + dy * dy
+                    val warp = 1.0f + k1 * r2 + k2 * r2 * r2
+                    pts[idx++] = ((cu / safeZoom) * warp * 0.5f + 0.5f).coerceIn(-0.25f, 1.25f)
+                    pts[idx++] = ((cv / safeZoom) * warp * 0.5f + 0.5f).coerceIn(-0.25f, 1.25f)
+                }
+            }
+            return pts
+        }
+
         private const val VERT_SRC = """#version 300 es
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
@@ -610,6 +714,10 @@ uniform float u_ui_dwell;
 uniform float u_ui_scale;
 uniform float u_ui_alpha;
 uniform float u_ui_parent_dim;
+uniform int u_lut_enabled;
+uniform int u_lut_grid_n;
+uniform sampler2D u_lut_left;
+uniform sampler2D u_lut_right;
 
 in vec2 v_ndc;
 out vec4 frag_color;
@@ -643,12 +751,36 @@ vec3 applyColorBlind(vec3 rgb, int mode) {
     return clamp(rgb + shift, 0.0, 1.0);
 }
 
+vec2 decodeLutSample(sampler2D tex, ivec2 coord) {
+    vec4 s = texelFetch(tex, coord, 0);
+    float u = (s.r * 255.0 * 256.0 + s.g * 255.0) / 65535.0;
+    float v = (s.b * 255.0 * 256.0 + s.a * 255.0) / 65535.0;
+    return vec2(u, v) * 2.0 - 0.5;
+}
+
+vec2 sampleLutMesh(vec2 eye_uv_in, int eye_idx, int n) {
+    vec2 clamped = clamp(eye_uv_in, vec2(0.0), vec2(1.0)) * float(n - 1);
+    ivec2 i0 = ivec2(floor(clamped));
+    i0 = min(i0, ivec2(n - 2));
+    vec2 f = clamped - vec2(i0);
+    vec2 p00 = (eye_idx == 0) ? decodeLutSample(u_lut_left, i0) : decodeLutSample(u_lut_right, i0);
+    vec2 p10 = (eye_idx == 0) ? decodeLutSample(u_lut_left, i0 + ivec2(1, 0)) : decodeLutSample(u_lut_right, i0 + ivec2(1, 0));
+    vec2 p01 = (eye_idx == 0) ? decodeLutSample(u_lut_left, i0 + ivec2(0, 1)) : decodeLutSample(u_lut_right, i0 + ivec2(0, 1));
+    vec2 p11 = (eye_idx == 0) ? decodeLutSample(u_lut_left, i0 + ivec2(1, 1)) : decodeLutSample(u_lut_right, i0 + ivec2(1, 1));
+    return mix(mix(p00, p10, f.x), mix(p01, p11, f.x), f.y);
+}
+
 vec2 mapEyeUv(vec2 p_base, float dist_scale, float ch_scale) {
     vec2 p = p_base;
-    if (u_lens_warp_enabled == 1) {
-        p *= dist_scale * ch_scale;
+    if (u_lens_warp_enabled == 1 && u_lut_enabled == 1 && u_lut_grid_n >= 3) {
+        vec2 su_sv = sampleLutMesh(p_base * 0.5 + 0.5, u_eye_index, u_lut_grid_n);
+        p = ((su_sv - 0.5) * 2.0) * ch_scale;
+    } else {
+        if (u_lens_warp_enabled == 1) {
+            p *= dist_scale * ch_scale;
+        }
+        p /= max(u_zoom, 0.25);
     }
-    p /= max(u_zoom, 0.25);
 
     if (u_atw_enabled == 1) {
         vec3 ray_now = normalize(vec3(p.x * u_tan_view.x, p.y * u_tan_view.y, -1.0));

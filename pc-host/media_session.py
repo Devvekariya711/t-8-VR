@@ -13,10 +13,11 @@ from media_player import IMAGE_EXTENSIONS, MediaPlayer
 
 
 class MediaSession:
-    def __init__(self):
+    def __init__(self, audio_mixer=None):
         self.queue = queue.Queue(maxsize=128)
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        self.audio_mixer = audio_mixer
         self.latest = None
         self.state = {
             "play": False,
@@ -70,10 +71,33 @@ class MediaSession:
                         player = None
                         src, req_layout = value[0], value[1]
                         is_img = bool(src) and Path(str(src)).suffix.lower() in IMAGE_EXTENSIONS
+                        audio_cb = (
+                            (lambda pcm: self.audio_mixer.push_source("media", pcm, yaw_deg=0.0, pitch_deg=0.0, gain=1.0))
+                            if self.audio_mixer is not None
+                            else None
+                        )
+                        flush_cb = (
+                            (lambda: self.audio_mixer.clear_source("media"))
+                            if self.audio_mixer is not None
+                            else None
+                        )
                         if is_img:
-                            player = MediaPlayer(source=src, layout=req_layout, loop=True, max_edge=4096)
+                            player = MediaPlayer(
+                                source=src,
+                                layout=req_layout,
+                                loop=True,
+                                max_edge=4096,
+                                audio_callback=audio_cb,
+                                audio_flush_callback=flush_cb,
+                            )
                         else:
-                            player = MediaPlayer(source=src, layout=req_layout, loop=True)
+                            player = MediaPlayer(
+                                source=src,
+                                layout=req_layout,
+                                loop=True,
+                                audio_callback=audio_cb,
+                                audio_flush_callback=flush_cb,
+                            )
                         active = True
                         last_source_key = None
                         last_published_layout = None
@@ -83,6 +107,8 @@ class MediaSession:
                         if player and player.paused == active:
                             player.toggle_pause()
                         if player and not active:
+                            if self.audio_mixer is not None:
+                                self.audio_mixer.clear_source("media")
                             with self.lock:
                                 self.state["play"] = False
                     elif player:

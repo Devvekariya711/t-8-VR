@@ -19,6 +19,8 @@ object Protocol {
     const val AUTH_CHALLENGE_MAGIC = 0x31415256 // "VRA1" LE
     const val AUTH_RESPONSE_MAGIC = 0x32415256 // "VRA2" LE
     const val AUTH_RESULT_MAGIC = 0x33415256 // "VRA3" LE
+    const val AUDIO_MAGIC = 0x55415256 // "VRAU" LE
+    const val SYNC_MAGIC = 0x31535256 // "VRS1" LE
 
     const val AUTH_ROLE_POSE = 1
     const val AUTH_ROLE_VIDEO = 2
@@ -30,6 +32,10 @@ object Protocol {
     const val AUTH_CHALLENGE_BYTES = 24
     const val AUTH_RESPONSE_BYTES = 36
     const val AUTH_RESULT_BYTES = 8
+    const val AUDIO_HEADER_BYTES = 16
+    const val AUDIO_CODEC_PCM16 = 0
+    const val AUDIO_CODEC_IMA_ADPCM = 1
+    const val SYNC_PACKET_BYTES = 32
 
     const val FLAG_KEYFRAME = 1 shl 0
     const val FLAG_CODEC_HEVC = 1 shl 1
@@ -103,6 +109,21 @@ object Protocol {
         buf.putFloat(arg0)
         buf.putFloat(arg1)
         buf.putInt(flags)
+    }
+
+    fun packClockSync(
+        bytesOut: ByteArray,
+        seq: Int,
+        t1ClientNs: Long,
+        t2HostNs: Long = 0L,
+        t3HostNs: Long = 0L,
+    ) {
+        val buf = ByteBuffer.wrap(bytesOut).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(SYNC_MAGIC)
+        buf.putInt(seq)
+        buf.putLong(t1ClientNs)
+        buf.putLong(t2HostNs)
+        buf.putLong(t3HostNs)
     }
 
     fun unpackCalibration(bytes: ByteArray): CalibrationPacket? {

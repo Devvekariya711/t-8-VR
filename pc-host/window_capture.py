@@ -55,21 +55,49 @@ def list_windows() -> list[dict]:
     return rows
 
 
+def quat_to_yaw_pitch_deg(quat) -> tuple[float, float]:
+    """Extract head gaze yaw (`-180..180`, right positive) and pitch (`-45..45`, up positive)."""
+    rot = quat_to_rot_mat3(*quat)
+    dx, dy, dz = -rot[6], -rot[7], -rot[8]
+    yaw = math.degrees(math.atan2(dx, -dz))
+    pitch = max(-40.0, min(40.0, math.degrees(math.asin(max(-1.0, min(1.0, dy))))))
+    return yaw, pitch
+
+
 def slot_hit(quat, slot: dict, aspect: float) -> tuple[bool, float, float]:
     rot = quat_to_rot_mat3(*quat)
     dx, dy, dz = -rot[6], -rot[7], -rot[8]
-    yaw = math.radians(YAW[slot["slot"]])
-    x, z = math.cos(yaw)*dx + math.sin(yaw)*dz, -math.sin(yaw)*dx + math.cos(yaw)*dz
+    yaw = math.radians(float(slot.get("yaw", YAW[slot["slot"]])))
+    pitch = math.radians(float(slot.get("pitch", 0.0)))
+    dist = max(1.2, min(4.0, float(slot.get("distance", 2.2))))
+    x1 = math.cos(yaw) * dx + math.sin(yaw) * dz
+    z1 = -math.sin(yaw) * dx + math.cos(yaw) * dz
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    y = cp * dy + sp * z1
+    z = -sp * dy + cp * z1
+    x = x1
     arc = math.radians(45. * slot["scale"])
     if slot["curved"]:
-        t = 2.2 / max(.0001, math.hypot(x, z))
+        t = dist / max(.0001, math.hypot(x, z))
         u = math.atan2(x, -z) / arc + .5
     else:
         if z >= -.0001: return False, .5, .5
-        t = -2.2/z
-        u = (x*t)/(arc*2.2)+.5
-    v = .5 - dy*t/(arc*2.2/max(.2, aspect))
+        t = -dist / z
+        u = (x * t) / (arc * dist) + .5
+    v = .5 - y * t / (arc * dist / max(.2, aspect))
     return 0 <= u <= 1 and 0 <= v <= 1, u, v
+
+
+def _slot_is_visible_in_fov(quat, slot: dict, max_angle_deg: float = 74.0) -> bool:
+    rot = quat_to_rot_mat3(*quat)
+    dx, dy, dz = -rot[6], -rot[7], -rot[8]
+    yr = math.radians(float(slot.get("yaw", YAW[slot["slot"]])))
+    pr = math.radians(float(slot.get("pitch", 0.0)))
+    sx = math.sin(yr) * math.cos(pr)
+    sy = math.sin(pr)
+    sz = -math.cos(yr) * math.cos(pr)
+    dot = max(-1.0, min(1.0, dx * sx + dy * sy + dz * sz))
+    return math.degrees(math.acos(dot)) <= max_angle_deg
 
 
 class WindowManager:
@@ -77,13 +105,35 @@ class WindowManager:
         self.layout_path = layout_path or ROOT / "window-layout.json"
         self.lock = threading.RLock()
         self.entries: dict[str, dict] = {}
-        self.slots = [{"slot": i, "id": "", "title": "", "scale": 1., "curved": True} for i in range(3)]
+        self.slots = [
+            {
+                "slot": i,
+                "id": "",
+                "title": "",
+                "pid": 0,
+                "scale": 1.,
+                "curved": True,
+                "yaw": YAW[i],
+                "pitch": 0.0,
+                "distance": 2.2,
+            }
+            for i in range(3)
+        ]
         if self.layout_path.is_file():
             try:
                 rows = json.loads(self.layout_path.read_text(encoding="utf-8"))
                 for i, row in enumerate(rows[:3]):
-                    self.slots[i].update({"title": str(row.get("title", "")), "scale": max(.75, min(1.25, float(row.get("scale", 1)))), "curved": bool(row.get("curved", True))})
+                    self.slots[i].update({
+                        "title": str(row.get("title", "")),
+                        "scale": max(.75, min(1.25, float(row.get("scale", 1)))),
+                        "curved": bool(row.get("curved", True)),
+                        "yaw": max(-135.0, min(135.0, float(row.get("yaw", YAW[i])))),
+                        "pitch": max(-40.0, min(40.0, float(row.get("pitch", 0.0)))),
+                        "distance": max(1.2, min(4.0, float(row.get("distance", 2.2)))),
+                    })
             except (OSError, ValueError, TypeError): pass
+        self._head_quat = (1.0, 0.0, 0.0, 0.0)
+        self.throttled = False
         self.dll_path = ROOT / "native" / "build" / "t8vr_capture.dll"
         self.available = os.name == "nt" and self.dll_path.is_file()
         self._active = False
@@ -121,10 +171,14 @@ class WindowManager:
             for slot in self.slots:
                 if slot["id"] in self.entries:
                     slot["title"] = self.entries[slot["id"]]["title"]
+                    slot["pid"] = int(self.entries[slot["id"]].get("pid", 0))
                 elif slot["title"]:
-                    slot["id"] = next((r["id"] for r in rows if r["title"] == slot["title"]), "")
+                    matched = next((r for r in rows if r["title"] == slot["title"]), None)
+                    slot["id"] = matched["id"] if matched else ""
+                    slot["pid"] = int(matched.get("pid", 0)) if matched else 0
                 else:
                     slot["id"] = ""
+                    slot["pid"] = 0
             return [{"id": r["id"], "title": r["title"]} for r in rows]
 
     def command(self, cmd):
@@ -141,7 +195,46 @@ class WindowManager:
                 key = str(cmd.get("value", ""))
                 if key not in self.entries: raise ValueError("Window closed; refresh the window list")
                 slot["id"], slot["title"] = key, self.entries[key]["title"]
-            elif op == "remove": slot.update(id="", title="")
+                slot["pid"] = int(self.entries[key].get("pid", 0))
+            elif op == "remove":
+                slot.update(id="", title="", pid=0)
+            elif op in ("yaw", "move_yaw"):
+                v = float(cmd.get("value"))
+                if not math.isfinite(v) or not -135.0 <= v <= 135.0: raise ValueError("Yaw must be -135 to 135 deg")
+                slot["yaw"] = round(v, 1)
+            elif op in ("pitch", "move_pitch"):
+                v = float(cmd.get("value"))
+                if not math.isfinite(v) or not -40.0 <= v <= 40.0: raise ValueError("Pitch must be -40 to 40 deg")
+                slot["pitch"] = round(v, 1)
+            elif op == "distance":
+                v = float(cmd.get("value"))
+                if not math.isfinite(v) or not 1.2 <= v <= 4.0: raise ValueError("Distance must be 1.2 to 4.0 m")
+                slot["distance"] = round(v, 2)
+            elif op == "set_pose":
+                pose_val = cmd.get("value")
+                if not isinstance(pose_val, dict):
+                    raise ValueError("Expected pose dictionary")
+                if "yaw" in pose_val:
+                    slot["yaw"] = round(max(-135.0, min(135.0, float(pose_val["yaw"]))), 1)
+                if "pitch" in pose_val:
+                    slot["pitch"] = round(max(-40.0, min(40.0, float(pose_val["pitch"]))), 1)
+                if "distance" in pose_val:
+                    slot["distance"] = round(max(1.2, min(4.0, float(pose_val["distance"]))), 2)
+                if "scale" in pose_val:
+                    slot["scale"] = max(0.75, min(1.25, float(pose_val["scale"])))
+                if "curved" in pose_val and isinstance(pose_val["curved"], bool):
+                    slot["curved"] = pose_val["curved"]
+            elif op == "move_to_gaze":
+                gyaw, gpitch = quat_to_yaw_pitch_deg(self._head_quat)
+                slot["yaw"] = round(max(-135.0, min(135.0, gyaw)), 1)
+                slot["pitch"] = round(max(-40.0, min(40.0, gpitch)), 1)
+            elif op == "reset_layout":
+                for si in range(3):
+                    self.slots[si].update(yaw=YAW[si], pitch=0.0, distance=2.2, scale=1.0, curved=True)
+            elif op == "preset_panorama":
+                pan_yaws = (-48.0, 0.0, 48.0)
+                for si in range(3):
+                    self.slots[si].update(yaw=pan_yaws[si], pitch=0.0, distance=2.1, scale=1.05, curved=True)
             elif op == "scale":
                 raw_v = cmd.get("value")
                 if isinstance(raw_v, bool) or raw_v is None:
@@ -158,8 +251,8 @@ class WindowManager:
                     raise ValueError("Invalid slot")
                 other = int(raw_other)
                 if not 0 <= other < 3: raise ValueError("Invalid slot")
-                self.slots[index], self.slots[other] = self.slots[other], self.slots[index]
-                self.slots[index]["slot"], self.slots[other]["slot"] = index, other
+                for k in ("id", "title", "pid", "scale", "curved"):
+                    self.slots[index][k], self.slots[other][k] = self.slots[other][k], self.slots[index][k]
             elif op == "focus":
                 row = self.entries.get(slot["id"])
                 if not row or not self._focus(row): raise ValueError("Windows did not allow this window to take focus")
@@ -178,6 +271,7 @@ class WindowManager:
     def gaze(self, quat, gaze, follow):
         from gaze_input import GazeHit
         with self.lock:
+            self._head_quat = quat
             slots = [dict(s) for s in self.slots]
             entries = dict(self.entries)
         gaze.last_hit = GazeHit(False, .5, .5)
@@ -225,15 +319,33 @@ class WindowManager:
             sizes = (c.c_int*6)()
             previous = [None]*3
             seq = 0
-            while not self._stop.wait(1/30):
+            while True:
+                wait_s = 0.25 if self.throttled else (1.0 / 30.0)
+                if self._stop.wait(wait_s):
+                    break
                 with self.lock:
-                    chosen = [self.entries.get(s["id"], {}).get("hwnd", 0) if self.active else 0 for s in self.slots]
+                    quat = self._head_quat
+                    slots_snap = [dict(s) for s in self.slots]
+                    chosen = [self.entries.get(s["id"], {}).get("hwnd", 0) if self.active else 0 for s in slots_snap]
                 for i, hwnd in enumerate(chosen):
                     if hwnd != previous[i]:
                         if dll.t8_set(handle, i, c.c_void_p(hwnd)) != 0:
                             self.error = "This window cannot be captured"
                         previous[i] = hwnd
-                if not any(chosen): continue
+                if not any(chosen):
+                    self.throttled = False
+                    continue
+                user = c.windll.user32
+                any_active_visible = False
+                for s, hwnd in zip(slots_snap, chosen):
+                    if not hwnd:
+                        continue
+                    if user.IsIconic(hwnd):
+                        continue
+                    if _slot_is_visible_in_fov(quat, s, max_angle_deg=76.0):
+                        any_active_visible = True
+                        break
+                self.throttled = not any_active_visible
                 result = dll.t8_read(handle, buf, len(buf), sizes)
                 if result > 0:
                     seq += 1

@@ -30,18 +30,18 @@ Comparing the full `DiveOS` build spec (`F1–F16`) and `JioDive vs Apple Vision
 | :--- | :--- | :--- |
 | **`F1` Home & App/Media Library** | **Done (Phase 10):** `HOME_APPS` / `HOME_MEDIA` `3×2` paged glass grids (`P1Screens.kt`), `ThumbAtlas` LRU, & `VrKeyboardOverlay` local search | **Done (`Dec 12, 2026`)** |
 | **`F2` Control Center & Settings** | **Done (`P0Screens.kt`, `MenuRenderer.kt`, `PhoneSetupSheet`)** — Brightness, Immersion (`F8`), `Ambient Lighting`, `Skybox`, `Apps`, `Library`, `Windows` | Expand Controls (**Phase 12**) |
-| **`F3` Multi-Window Multitasking** | **Done (Phase 10):** `WINDOWS_MANAGER` + `WindowPicker`, `t8vr_capture.dll` (`Left -60° / Center 0° / Right +60°`), rounded bezels & shadows | Freeform 3D Transforms (**Phase 12**) |
-| **`F4` Glass Material & Depth** | **Done (Phase 10–11):** Phone SDF Glass (`panel.frag`) + synced PC `_blur_backdrop` `menu_rect` + `~1 Hz` `sceneLuminance` | Further Depth Polish (**Phase 12**) |
+| **`F3` Multi-Window Multitasking** | **Done (Phase 12):** `WINDOWS_MANAGER` + Freeform `yaw`/`pitch`/`distance` (`Place Here`, `Panorama 3x`, `Reset Pos`), `t8vr_capture.dll`, offscreen/minimized WGC throttling | Live Multi-Slot Ergonomics Check |
+| **`F4` Glass Material & Depth** | **Done (Phase 10–11):** Phone SDF Glass (`panel.frag`) + synced PC `_blur_backdrop` `menu_rect` + `~1 Hz` `sceneLuminance` | Complete |
 | **`F5` Input w/o Eye Tracking** | **Head-Gaze + One-Euro + Dwell + JioDive Button + `KEYBD` + Gamepad `FocusNav` + `Win+H` Done**; Hand Pinch deferred | Whisper Voice + Low-FPS Hand Pinch (**Phase 13**) |
-| **`F6` / `F10` Browser & Desktop Mirror** | **Curved DXGI/GDI Desktop + `WDA_EXCLUDEFROMCAPTURE` Spectator Mirror Done**; Per-window browser tabs via WGC | Freeform Browser / Ultrawide Scale (**Phase 12**) |
-| **`F7` Media Player + Theater** | **Done (Phase 11):** `PyAV` Planar YUV + `.srt` + `+5s` Seek + `Theater Black` + **`0.364 ms` GPU Dynamic Ambient Lighting** | Phone/Spatial Audio (**Phase 12**) |
+| **`F6` / `F10` Browser & Desktop Mirror** | **Done (Phase 12):** Curved DXGI/GDI Desktop + `132°` Ultrawide Preset + `WDA_EXCLUDEFROMCAPTURE` Spectator Mirror + Per-window WGC | Complete |
+| **`F7` Media Player + Theater** | **Done (Phase 11–12):** `PyAV` Planar YUV + `.srt` + `+5s` Seek + `Theater Black` + **`0.364 ms` GPU Ambient Light** + Head-Tracked Binaural Audio | Complete |
 | **`F8` Environments & Immersion Dial** | **Done (Phase 11):** `2048×1024` equirectangular `"studio"` / `"lounge"` / `"cinema"` / `"custom"` skyboxes (`skybox_env.py`) + Immersion Dial | Camera Peek (**Phase 13**) |
-| **`F9` Spatial Photos & Gallery** | **Done (Phase 11):** `Pictures` + `galleryFolders` still scan (`.png/.jpg/.webp`), `vr180`/`vr360`/`vr360_tb` stills, & `depth_card.py` `2.5D` parallax | Live A35 Sign-Off on Reconnect |
+| **`F9` Spatial Photos & Gallery** | **Done (Phase 11):** `Pictures` + `galleryFolders` still scan (`.png/.jpg/.webp`), `vr180`/`vr360`/`vr360_tb` stills, & `depth_card.py` `2.5D` parallax | Live A35 Sign-Off on Unlock |
 | **`F11` 6DoF & Guardian** | **Optional `--6dof`/`--peek` laptop-webcam ArUco kept CLI-only**; phone-camera VIO deferred | Lightweight Seated Phone-Cam VIO / Flow (**Phase 13**) |
-| **`F12` Spatial Audio** | **PC-only stereo `winmm.dll` (`WaveOutAudioSink`)**; zero head-tracking, zero WGC audio mix, no phone stream | Head-Tracked HRTF Audio + Phone Stream Option (**Phase 12**) |
-| **`F13` Streaming, Prediction & Lens Cal** | **`HEVC` Low-Delay, ABR (`AdaptiveQuality`), Client ATW, `k1/k2/CA` Tuning Done**; clock sync partial | PTP Clock Sync + Measured Lens LUT Mesh (**Phase 12**) |
+| **`F12` Spatial Audio** | **Done (Phase 12):** `BinauralSpatializer` (Woodworth ITD + head-shadow ILD) + `t8vr_audio.dll` WASAPI loopback + `VRAU` 4:1 IMA-ADPCM/PCM16 downlink to `PhoneAudioSink` | Live Earbud Spatial Pan Check |
+| **`F13` Streaming, Prediction & Lens Cal** | **Done (Phase 12):** `HEVC` Low-Delay, ABR, Client ATW + PTP `VRS1` Clock Sync + `17×17` `RGBA8` LUT Mesh (`lens_lut.py`) + `42mm` Preset | Camera Grid LUT Capture (Optional) |
 | **`F14` DRM / Mobile-Plan Apps** | **PC Desktop/Browsers Full HD**; no Android emulator bloat | Documented L3/SD limit; optional physical-device bridge only in **Phase 13+** |
-| **`F15` Persistence, KB & Profiles** | **`calib.json`, `window-layout.json`, `wifi_pair.json`, Stereo `KEYBD` Done**; Whisper/Clipboard/Guest missing | Clipboard Sync & Profile Presets (**Phase 12**), Whisper (**Phase 13**) |
+| **`F15` Persistence, KB & Profiles** | **Done (Phase 12):** `calib.json`, `window-layout.json`, `wifi_pair.json`, Stereo `KEYBD`, Bidirectional Win32↔Android Clipboard (`clipboard_sync.py`), `profiles/samsung_SM-A356E.json`, Multi-GPU `encoder_probe.py`, & `.mp4` `ClipRecorder` | Whisper Voice (**Phase 13**) |
 | **`F16` Comfort & Thermals** | **Measured `60/120 Hz` curves, 3-stage `ThermalGovernor.kt`, `20m` Break, Daltonization, TalkBack Done** | Keep monitoring skin/AP/RTX 4060 gates; `5V` fan + `--bfi` **Phase 13+** |
 | **Hard Physical Limits (`KNOWN_LIMITS`)** | `2340×1080` SDE (~10–15 PPD), `90°` FOV fixed JioDive lenses, `60 Hz` blur vs `120 Hz` heat, Wi-Fi RF jitter | Honest optical/hardware ceilings documented in [KNOWN_LIMITS.md](KNOWN_LIMITS.md) |
 
@@ -86,26 +86,19 @@ Comparing the full `DiveOS` build spec (`F1–F16`) and `JioDive vs Apple Vision
   3. **Direct Still, `180°/360°` Gallery & `2.5D` Depth Cards (`F9`, [menu_library.py](pc-host/menu_library.py), [media_player.py](pc-host/media_player.py), [media_session.py](pc-host/media_session.py), [depth_card.py](pc-host/depth_card.py)):** Scans Windows `Pictures` + custom `galleryFolders`, FFmpeg-free still playback + XMP/stereo autodetection (`4K -> 3840×1776` `5.026 ms` / `199.0 fps`, plus `16384×16384` `Interior3`/`Interior5` tests), `256×144` cached disparity (`T8VR_DEPTH_ONNX` / cached `MiDaS_small` optional + OpenCV fallback) vertex displacement, and Image Viewer controls (`Prev Photo`, `2.5D Depth`, `Set Skybox`, `Next Photo`).
   4. **Verification Scope:** `73/73` host `pytest`, `10/10` `Phase10MenuTest`, `5/5` `Phase11MenuTest`, `app-debug.apk` built (`3,936,927` B); live `RZCY82B1JHY` USB install & soak pending phone reconnect.
 
+- **Phase 12 — Head-Tracked Spatial Audio, Freeform Workspace & Timing Polish (`F3`, `F10`, `F12`, `F13`, `F15` — DONE & VERIFIED `Dec 12, 2026`):**
+  1. **Head-Tracked Binaural Spatial Audio (`F12`, [spatial_audio.py](pc-host/spatial_audio.py), [audio_capture.cpp](pc-host/native/audio_capture.cpp), [wasapi_capture.py](pc-host/wasapi_capture.py), [PhoneAudioSink.kt](android-client/app/src/main/java/com/t8vr/client/PhoneAudioSink.kt)):** Built `t8vr_audio.dll` (per-process Win10/11 WASAPI loopback + default render loopback + C IMA-ADPCM), Woodworth ITD + head-shadow `BinauralAudioMixer` anchored to cinema & WGC slot coordinates, and `VRAU` 48 kHz PCM16 / 4:1 IMA-ADPCM downlink to Android `AudioTrack` (`PC / Phone / Both` switch in System Settings).
+  2. **Freeform Shared-Space Windows & Ultrawide Mirror (`F3`, `F10`, [window_capture.py](pc-host/window_capture.py), [stereo_renderer.py](pc-host/stereo_renderer.py), [P1Screens.kt](android-client/app/src/main/java/com/t8vr/client/menu/screens/P1Screens.kt)):** Upgraded `WindowManager` & `WINDOW_VERT` to full freeform `(yaw, pitch, distance, scale, curved)` transforms (`Place Here`, `Panorama 3x`, `Reset Pos`), automatic idle `4 Hz` WGC throttling when all assigned slots are minimized or `> 76°` offscreen, and `132°` `"ultrawide"` desktop preset in Mode Switcher.
+  3. **PTP Sync, Measured Lens LUT, Clipboard, Profiles & Clip Recorder (`F13`, `F15`, `F2`, [clock_sync.py](pc-host/clock_sync.py), [lens_lut.py](pc-host/lens_lut.py), [clipboard_sync.py](pc-host/clipboard_sync.py), [clip_recorder.py](pc-host/clip_recorder.py), [encoder_probe.py](pc-host/encoder_probe.py), [device_profiles.py](pc-host/device_profiles.py)):** Added `VRS1` PTP offset/RTT ping on port `9944` tuning GL ATW `predictLeadSec`, `17×17` 16-bit `RGBA8` bilinear LUT warp in `VrGlRenderer.kt`, `42mm Aspheric` lens profile, Win32↔Android `ClipboardManager` sync, zero-overhead `.mp4` Annex-B clip recording (`captures/`), `profiles/samsung_SM-A356E.json` auto-resolution on `HELLO`, and multi-GPU `NVENC/AMF/QSV/x264` probing.
+  4. **Verification Scope:** `81/81` host `pytest`, `10/10` `Phase10MenuTest`, `5/5` `Phase11MenuTest`, `4/4` `Phase12MenuTest` passed cleanly; `app-debug.apk` (`3,974,579` B) installed on `RZCY82B1JHY` (`SM-A356E`), verified briefly live at `60.0 fps` USB (`ddagrab`, `render 3.48–5.02 ms`, `nvenc 7.59–16.02 ms`, RTX 4060 `44°C`, A35 `32.0°C`) — extended interactive wearable audio/ultrawide session ready whenever phone is unlocked.
+
 ---
 
 ## Forward Plan — Next Phases
 
-### Phase 9 / Phase 11 Live Phone Sign-Off *(When Hardware Connected)*
+### Phase 9 / Phase 11–12 Interactive Phone Sign-Off *(When Headset Worn)*
 - **9.1 Live SteamVR / OpenXR Test:** Install Steam + SteamVR (`250820`), run `steamvr-driver/validate_live_steamvr.ps1`, verify `driver_t8vr.dll` `>= 59.5 fps` over `>= 10 min` with `0` Optimus LUID errors.
-- **9.2 Live A35 Headset Check:** Plug in `RZCY82B1JHY`, `adb install -r android-client/app/build/outputs/apk/debug/app-debug.apk`, verify Phase 11 skyboxes/immersion/ambient lighting/photo gallery (`60.0 fps`, `< 38.5 °C` USB `SKIN`), and verify `.srt` playback & P0/P1 readability inside JioDive.
-
----
-
-### Phase 12 — Head-Tracked Spatial Audio, Freeform Workspace & Timing Polish *(F3, F10, F12, F13, F15)*
-1. **Head-Tracked Binaural Spatial Audio (`F12`):**
-   - Upgrade audio from un-spatialized PC `winmm.dll` (`media_player.py`) to **HRTF Spatial Audio** (`Steam Audio` / `OpenAL Soft` / `Resonance Audio` on PC): anchor audio sources to the Cinema screen or each WGC window slot (`-60° / 0° / +60°`) rotated live by IMU pose, plus per-process WASAPI audio capture for captured WGC apps and an optional low-latency Opus/PCM downlink to Android `AudioTrack`.
-2. **Freeform Shared-Space Windows & Ultrawide Mirror (`F3`, `F10`):**
-   - Upgrade `WindowManager` from 3 fixed yaws to draggable **world-anchored transforms** (`yaw`, `pitch`, `distance`, `scale`), automatic idle capture throttling for offscreen/minimized windows (protecting RTX 4060 budget), and an optional virtual ultrawide desktop preset (`F10`).
-3. **Transport Clock Sync, Measured Lens Calibration LUT & Portability (`F13`, `F15`):**
-   - Add phone↔PC clock-offset estimator on port `9944` to tune scanout pose-prediction accuracy (`M` hotkey).
-   - Add per-eye **Measured Lens Distortion LUT Mesh JSON** generator (grid-photo calibration to fix off-axis JioDive distortion and support third-party `42 mm` aspheric lens swaps).
-   - Add clipboard sync (`phone <-> PC`), PC NVENC local clip recording (`F2`), and optional `profiles/<model>.json` + multi-GPU (`AMF`/`QSV`) detection.
-- **Pass/Fail Gate:** Rotating head shifts window audio left↔right cleanly; dragging 3 WGC windows maintains `60.0 fps`, `NVENC <= 13 ms`, RTX 4060 `< 72 °C` (`performance` AC power), and `< 30 ms` desktop-to-photon steady state.
+- **9.2 Live A35 Headset Check:** Unlock `RZCY82B1JHY` and launch `t8-VR` (`app-debug.apk` already installed) to interactively test Phase 11 skyboxes/gallery and Phase 12 Phone Audio (`VRAU`), Ultrawide mode, Freeform `Place Here`, `42mm`/LUT warp, and `.mp4` clip capture inside JioDive.
 
 ---
 

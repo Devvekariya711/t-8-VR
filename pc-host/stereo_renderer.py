@@ -367,6 +367,7 @@ uniform float u_radius;
 uniform float u_height_m;
 uniform float u_center_y;
 uniform float u_yaw;
+uniform float u_pitch;
 uniform int u_flat;
 out vec2 v_panel_uv;
 out vec2 v_tex_uv;
@@ -375,12 +376,15 @@ void main() {
     const float PAD = 0.045;
     vec2 p_uv = in_uv * (1.0 + 2.0 * PAD);
     float theta = p_uv.x * u_arc_rad;
-    vec3 wp = (u_flat == 1)
-        ? vec3(u_radius * theta, u_center_y + p_uv.y * u_height_m, -u_radius)
-        : vec3(u_radius * sin(theta), u_center_y + p_uv.y * u_height_m, -u_radius * cos(theta));
+    vec3 local_p = (u_flat == 1)
+        ? vec3(u_radius * theta, p_uv.y * u_height_m, -u_radius)
+        : vec3(u_radius * sin(theta), p_uv.y * u_height_m, -u_radius * cos(theta));
+    float cp = cos(u_pitch);
+    float sp = sin(u_pitch);
+    vec3 pitched = vec3(local_p.x, local_p.y * cp - local_p.z * sp, local_p.y * sp + local_p.z * cp);
     float c = cos(u_yaw);
     float s = sin(u_yaw);
-    wp.xz = mat2(c, s, -s, c) * wp.xz;
+    vec3 wp = vec3(c * pitched.x - s * pitched.z, u_center_y + pitched.y, s * pitched.x + c * pitched.z);
     vec2 uv = vec2(p_uv.x + 0.5, 0.5 - p_uv.y);
     v_panel_uv = uv;
     v_tex_uv = uv;
@@ -800,6 +804,7 @@ class StereoTestRenderer:
         self.sphere_mode = 0          # 0=vr180, 1=vr360, 2=vr360_tb, 3=sbs_immersive
         self.screen_arc_deg = 95.0
         self.screen_distance_m = 2.2
+        self.ultrawide_desktop = False
         self.src_aspect = 16.0 / 9.0
         self.gaze_uv = (0.5, 0.5)
         self.gaze_active: float | bool = 0.0
@@ -1111,7 +1116,6 @@ class StereoTestRenderer:
             self._bind_media_textures(p)
             p["u_vp"].write(vp.T.tobytes())
             p["u_sharpen"].value = float(max(0.0, min(1.0, self.pc_sharpen)))
-            p["u_radius"].value = 2.2
             p["u_center_y"].value = 1.65
             yaws = (-60.0, 0.0, 60.0)
 
@@ -1123,10 +1127,13 @@ class StereoTestRenderer:
                     self.scene_fbo.depth_mask = depth_write
                     p["u_pass"].value = pass_idx
                     for i, slot, width, height in active_slots:
+                        dist = max(1.2, min(4.0, float(slot.get("distance", 2.2))))
                         arc = math.radians(45.0 * float(slot["scale"]))
+                        p["u_radius"].value = dist
                         p["u_arc_rad"].value = arc
-                        p["u_height_m"].value = arc * 2.2 / (width / float(height))
-                        p["u_yaw"].value = math.radians(yaws[i])
+                        p["u_height_m"].value = arc * dist / (width / float(height))
+                        p["u_yaw"].value = math.radians(float(slot.get("yaw", yaws[i])))
+                        p["u_pitch"].value = math.radians(float(slot.get("pitch", 0.0)))
                         p["u_flat"].value = 0 if slot["curved"] else 1
                         p["u_atlas"].value = ((i % 2) * 0.5, (i // 2) * 0.5, 0.5, 0.5)
                         p["u_gaze_uv"].value = tuple(self.window_hover[1:])
@@ -1140,8 +1147,10 @@ class StereoTestRenderer:
 
         if self.content_mode == "cinema":
             self._bind_media_textures(self.cinema_prog)
-            arc_rad = math.radians(self.screen_arc_deg)
-            arc_w_m = max(0.5, arc_rad * self.screen_distance_m)
+            eff_arc_deg = max(self.screen_arc_deg, 132.0) if (self.ultrawide_desktop and self.cinema_stereo == 0) else self.screen_arc_deg
+            eff_dist = min(self.screen_distance_m, 2.05) if (self.ultrawide_desktop and self.cinema_stereo == 0) else self.screen_distance_m
+            arc_rad = math.radians(eff_arc_deg)
+            arc_w_m = max(0.5, arc_rad * eff_dist)
             aspect = self.src_aspect
             if self.cinema_stereo == 1 and aspect >= 2.3:
                 aspect *= 0.5
@@ -1150,7 +1159,7 @@ class StereoTestRenderer:
             height_m = arc_w_m / max(0.3, aspect)
             self.cinema_prog["u_vp"].write(vp.T.tobytes())
             self.cinema_prog["u_arc_rad"].value = arc_rad
-            self.cinema_prog["u_radius"].value = self.screen_distance_m
+            self.cinema_prog["u_radius"].value = eff_dist
             self.cinema_prog["u_height_m"].value = height_m
             self.cinema_prog["u_center_y"].value = 1.65
             self.cinema_prog["u_gaze_uv"].value = self.gaze_uv

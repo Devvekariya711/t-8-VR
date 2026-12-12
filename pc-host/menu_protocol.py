@@ -8,7 +8,7 @@ import threading
 from collections import deque
 from typing import Any
 
-from protocol import INPUT_MAGIC, POSE_MAGIC, CALIB_MAGIC
+from protocol import INPUT_MAGIC, POSE_MAGIC, CALIB_MAGIC, SYNC_MAGIC
 
 INPUT_ACTION_MENU_HELLO = 17
 MENU_MAGIC = 0x314D5256  # VRM1
@@ -49,6 +49,11 @@ class MessageReader:
                 if not isinstance(value, dict):
                     raise ValueError("menu payload must be an object")
                 out.append((kind, value))
+            elif magic == SYNC_MAGIC:
+                size = 32
+                if len(self.buffer) < size:
+                    break
+                out.append((SYNC_MAGIC, bytes(self.buffer[:size])))
             else:
                 expected = (POSE_MAGIC, INPUT_MAGIC) if self.from_phone else (CALIB_MAGIC,)
                 if magic not in expected:

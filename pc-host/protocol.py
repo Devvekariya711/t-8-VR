@@ -16,6 +16,8 @@ POSE_MAGIC = 0x31505256  # "VRP1" little-endian
 VIDEO_MAGIC = 0x31465256  # "VRF1" little-endian
 CALIB_MAGIC = 0x31435256  # "VRC1" little-endian
 INPUT_MAGIC = 0x31495256  # "VRI1" little-endian
+AUDIO_MAGIC = 0x55415256  # "VRAU" little-endian (48 kHz spatial stereo downlink)
+SYNC_MAGIC = 0x31535256   # "VRS1" little-endian (32B PTP-style clock sync ping/pong)
 AUTH_CHALLENGE_MAGIC = 0x31415256  # "VRA1" little-endian
 AUTH_RESPONSE_MAGIC = 0x32415256   # "VRA2" little-endian
 AUTH_RESULT_MAGIC = 0x33415256     # "VRA3" little-endian
@@ -69,6 +71,14 @@ CALIB_STRUCT = struct.Struct("<IIffffffffI")
 # VideoFrameHeader: magic(I), frame_id(I), echo_seq_id(I), flags(I),
 # echo_client_ts_ns(Q), pose_qw, pose_qx, pose_qy, pose_qz (4f), payload_len(I) -> 44 bytes
 FRAME_HDR_STRUCT = struct.Struct("<IIIIQffffI")
+
+# AudioFrameHeader (downlink on port 9945): magic(I), seq(I), flags_codec(I), payload_len(I) -> 16 bytes
+AUDIO_HDR_STRUCT = struct.Struct("<IIII")
+AUDIO_CODEC_PCM16 = 0
+AUDIO_CODEC_IMA_ADPCM = 1
+
+# ClockSyncPacket (bidirectional on port 9944): magic(I), seq(I), t1_client_ns(Q), t2_host_ns(Q), t3_host_ns(Q) -> 32 bytes
+SYNC_STRUCT = struct.Struct("<IIQQQ")
 
 # Wi-Fi mutual challenge-response authentication structs:
 # Challenge (PC -> Phone): magic(I), version(I), nonce(16s) -> 24 bytes
@@ -200,6 +210,60 @@ class VideoFrameHeader:
             pose_qz=qz,
             payload_len=payload_len,
         )
+
+
+@dataclass(slots=True)
+class AudioFrameHeader:
+    """Metadata prepended to every 48 kHz spatial stereo audio packet sent to Android."""
+
+    seq: int
+    codec_flags: int
+    payload_len: int
+
+    def pack(self) -> bytes:
+        return AUDIO_HDR_STRUCT.pack(
+            AUDIO_MAGIC,
+            self.seq & 0xFFFFFFFF,
+            self.codec_flags & 0xFFFFFFFF,
+            self.payload_len & 0xFFFFFFFF,
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes) -> AudioFrameHeader:
+        if len(data) != AUDIO_HDR_STRUCT.size:
+            raise ValueError(f"Expected {AUDIO_HDR_STRUCT.size} bytes, got {len(data)}")
+        magic, seq, codec_flags, payload_len = AUDIO_HDR_STRUCT.unpack(data)
+        if magic != AUDIO_MAGIC:
+            raise ValueError(f"Invalid audio magic: 0x{magic:08x}")
+        return cls(seq=seq, codec_flags=codec_flags, payload_len=payload_len)
+
+
+@dataclass(slots=True)
+class ClockSyncPacket:
+    """32-byte PTP-style clock offset and RTT measurement packet on port 9944."""
+
+    seq: int
+    t1_client_ns: int
+    t2_host_ns: int = 0
+    t3_host_ns: int = 0
+
+    def pack(self) -> bytes:
+        return SYNC_STRUCT.pack(
+            SYNC_MAGIC,
+            self.seq & 0xFFFFFFFF,
+            self.t1_client_ns & 0xFFFFFFFFFFFFFFFF,
+            self.t2_host_ns & 0xFFFFFFFFFFFFFFFF,
+            self.t3_host_ns & 0xFFFFFFFFFFFFFFFF,
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes) -> ClockSyncPacket:
+        if len(data) != SYNC_STRUCT.size:
+            raise ValueError(f"Expected {SYNC_STRUCT.size} bytes, got {len(data)}")
+        magic, seq, t1, t2, t3 = SYNC_STRUCT.unpack(data)
+        if magic != SYNC_MAGIC:
+            raise ValueError(f"Invalid sync magic: 0x{magic:08x}")
+        return cls(seq=seq, t1_client_ns=t1, t2_host_ns=t2, t3_host_ns=t3)
 
 
 @dataclass(slots=True)
