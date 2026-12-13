@@ -23,7 +23,7 @@ import kotlin.math.roundToInt
 
 /**
  * Pure degree-space layout builder for all P0 screens:
- * Connect, ControlCenter, Settings (4 tabs), ModeSwitcher, and MediaControls.
+ * Connect, ControlCenter, Settings (5 tabs), ModeSwitcher, and MediaControls.
  */
 object P0Screens {
     data class BuiltScreen(
@@ -117,8 +117,40 @@ object P0Screens {
         val widgets = ArrayList<Widget>()
         val extraChrome = ArrayList<(UiBuildContext) -> Unit>()
 
-        // Row 1: Title + status summary + Close
+        // Row 1: Title + status summary + Quick Voice / Quick Peek + Close
         val headY = pDeg + 19.3f
+        widgets.add(
+            ButtonWidget(
+                "cc:voice",
+                "",
+                iconName = "volume-2",
+                selected = snap.voiceMode != "off",
+                roundIconOnly = true,
+            ) {
+                onEvent(MenuEvent.ToggleQuickVoice)
+            }.apply {
+                xDeg = 18.4f
+                yDeg = headY
+                wDeg = 4.4f
+                hDeg = 4.4f
+            },
+        )
+        widgets.add(
+            ButtonWidget(
+                "cc:peek",
+                "",
+                iconName = "eye",
+                selected = snap.peek,
+                roundIconOnly = true,
+            ) {
+                onEvent(MenuEvent.SetPeek(!snap.peek))
+            }.apply {
+                xDeg = 23.6f
+                yDeg = headY
+                wDeg = 4.4f
+                hDeg = 4.4f
+            },
+        )
         val closeBtn = ButtonWidget("cc:close", "", iconName = "x", roundIconOnly = true) {
             onEvent(MenuEvent.Close)
         }.apply {
@@ -266,7 +298,7 @@ object P0Screens {
         extraChrome.add(ipdDraw)
         extraChrome.add(zoomDraw)
 
-        // Row 7 Footer: Settings, Mode, Media, Close
+        // Row 7 Footer: Settings, Sensors, Media, Close
         val footY = pDeg - 19.1f
         val fXs = floatArrayOf(-24f, -8f, +8f, +24f)
         widgets.add(
@@ -275,8 +307,8 @@ object P0Screens {
             }.apply { xDeg = fXs[0]; yDeg = footY; wDeg = 14.4f; hDeg = 4.6f },
         )
         widgets.add(
-            ButtonWidget("cc:mode", "Mode", "layers", variant = ButtonVariant.ACCENT) {
-                onEvent(MenuEvent.OpenScreen(ScreenId.MODE_SWITCHER))
+            ButtonWidget("cc:sensors", "Sensors", "hand", variant = ButtonVariant.ACCENT) {
+                onEvent(MenuEvent.OpenSettingsTab(SettingsTab.SENSORS))
             }.apply { xDeg = fXs[1]; yDeg = footY; wDeg = 14.4f; hDeg = 4.6f },
         )
         widgets.add(
@@ -293,11 +325,11 @@ object P0Screens {
         return BuiltScreen(panelW, panelH, pDeg, widgets, "cc:recenter") { ctx ->
             emitGlassPanelBackground(ctx, 0f, pDeg, panelW, panelH, ctx.tokens.deg.panelRadius, snap.solidGlass)
             emitLabel(
-                ctx, "Control Center", 0f, headY, ctx.tokens.deg.textTitle, true, 30f,
+                ctx, "Control Center", 0f, headY, ctx.tokens.deg.textTitle, true, 22.8f,
                 1f, 1f, 1f, ctx.tokens.color.text1, alignLeft = true, leftEdgeDeg = -31.2f,
             )
-            val statusStr = String.format(Locale.US, "%d fps · %.1f°C · %d%%", snap.fps.roundToInt(), snap.batTempC, snap.batteryPct)
-            emitLabel(ctx, statusStr, 12.5f, headY, ctx.tokens.deg.textSmall, false, 24f, 1f, 1f, 1f, ctx.tokens.color.text2)
+            val statusStr = String.format(Locale.US, "%dfps · %.0f°C · %d%%", snap.fps.roundToInt(), snap.batTempC, snap.batteryPct)
+            emitLabel(ctx, statusStr, 4.2f, headY, ctx.tokens.deg.textSmall, false, 19.6f, 1f, 1f, 1f, ctx.tokens.color.text2)
             extraChrome.forEach { it(ctx) }
         }
     }
@@ -320,7 +352,7 @@ object P0Screens {
                 .apply { xDeg = +29.0f; yDeg = headY; wDeg = 4.4f; hDeg = 4.4f; allowDwell = false },
         )
 
-        // Segmented 4-tab capsule bar (w = 62.4, h = 4.8 -> 15.6 deg each)
+        // Segmented 5-tab capsule bar (w = 62.4, h = 4.8 -> 12.48 deg each)
         val tabBar = TabBarWidget(
             "st:tabs",
             SettingsTab.entries.map { it.title },
@@ -360,7 +392,7 @@ object P0Screens {
 
                 widgets.add(
                     ListRowWidget(
-                        "st:hz", "Refresh Rate", "gauge",
+                        "st:hz", "Refresh", "gauge",
                         if (snap.use60Hz) "60 Hz Cool" else "120 Hz Smooth",
                         selected = !snap.use60Hz,
                     ) { onEvent(MenuEvent.ToggleRefresh) }
@@ -581,6 +613,85 @@ object P0Screens {
                         0f, pDeg - 21.8f, ctx.tokens.deg.textSmall, false, 56f, 1f, 1f, 1f, ctx.tokens.color.text2, maxChars = 48,
                     )
                 }
+            }
+
+            SettingsTab.SENSORS -> {
+                val voiceLabel = when (snap.voiceMode) {
+                    "ptt" -> "PTT (R1)"
+                    "vad" -> "Auto VAD"
+                    else -> "Off"
+                }
+                val nextVoiceMode = when (snap.voiceMode) {
+                    "off" -> "ptt"
+                    "ptt" -> "vad"
+                    else -> "off"
+                }
+                widgets.add(
+                    ListRowWidget(
+                        "st:voice_mode",
+                        "Voice",
+                        "volume-2",
+                        voiceLabel,
+                        trailingChevron = false,
+                        selected = snap.voiceMode != "off",
+                    ) {
+                        onEvent(MenuEvent.SetVoiceMode(nextVoiceMode))
+                    }.apply { xDeg = -16.0f; yDeg = rowY[0]; wDeg = 30.4f; hDeg = 5.0f },
+                )
+                widgets.add(
+                    ToggleWidget("st:peek", "Cam Peek", "eye", snap.peek) {
+                        onEvent(MenuEvent.SetPeek(!snap.peek))
+                    }.apply { xDeg = +16.0f; yDeg = rowY[0]; wDeg = 30.4f; hDeg = 5.0f },
+                )
+                defFocus = "st:voice_mode"
+
+                val camMixPct = (snap.camMix * 100f).roundToInt().coerceIn(0, 100)
+                val camSl = SliderWidget(
+                    "st:cam_mix",
+                    "Passthrough Blend",
+                    "$camMixPct%",
+                    snap.camMix.coerceIn(0f, 1f),
+                    0.10f,
+                ) { n -> onEvent(MenuEvent.SetCamMix(n.coerceIn(0f, 1f))) }
+                val camSt = camSl.createSteppers { d ->
+                    onEvent(MenuEvent.SetCamMix((snap.camMix + d).coerceIn(0f, 1f)))
+                }
+                camSl.layoutWithSteppers(camSt[0], camSt[1], 0.0f, rowY[1], 62.4f, 5.0f)
+                widgets.add(camSt[0]); widgets.add(camSl); widgets.add(camSt[1])
+
+                widgets.add(
+                    ToggleWidget("st:cam_imm", "Room Backdrop", "layers", snap.camBackdrop) {
+                        onEvent(MenuEvent.SetCamBackdrop(!snap.camBackdrop))
+                    }.apply { xDeg = -16.0f; yDeg = rowY[2]; wDeg = 30.4f; hDeg = 5.0f },
+                )
+                widgets.add(
+                    ToggleWidget("st:hand_pinch", "Hand Pinch Ray", "hand", snap.handPinch) {
+                        onEvent(MenuEvent.SetHandPinch(!snap.handPinch))
+                    }.apply { xDeg = +16.0f; yDeg = rowY[2]; wDeg = 30.4f; hDeg = 5.0f },
+                )
+
+                widgets.add(
+                    ToggleWidget("st:cam_6dof", "Seated Cam 6DoF", "compass", snap.cam6dof) {
+                        onEvent(MenuEvent.SetCam6Dof(!snap.cam6dof))
+                    }.apply { xDeg = 0.0f; yDeg = rowY[3]; wDeg = 62.4f; hDeg = 5.0f },
+                )
+
+                widgets.add(
+                    ButtonWidget("st:cam_recenter", "Recenter 6DoF", "compass", variant = ButtonVariant.SECONDARY) {
+                        onEvent(MenuEvent.Recenter6Dof)
+                    }.apply { xDeg = -21.2f; yDeg = rowY[4]; wDeg = 20.0f; hDeg = 5.0f },
+                )
+                val effSkinC = if (!snap.skinTempC.isNaN() && snap.skinTempC > 0f) {
+                    snap.skinTempC
+                } else {
+                    snap.batTempC + 2.3f
+                }
+                val dofLabel = if (snap.cam6dof && snap.cam6dofTracking) "6DoF" else "3DoF"
+                val camStatusStr = String.format(Locale.US, "%dfps · %.0f°C · %s", snap.camFps, effSkinC, dofLabel)
+                widgets.add(
+                    ListRowWidget("st:cam_status", "Cam / Skin", "gauge", camStatusStr, trailingChevron = false) {
+                    }.apply { xDeg = +10.8f; yDeg = rowY[4]; wDeg = 40.8f; hDeg = 5.0f; focusable = false },
+                )
             }
         }
 

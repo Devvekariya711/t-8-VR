@@ -21,6 +21,7 @@ object Protocol {
     const val AUTH_RESULT_MAGIC = 0x33415256 // "VRA3" LE
     const val AUDIO_MAGIC = 0x55415256 // "VRAU" LE
     const val SYNC_MAGIC = 0x31535256 // "VRS1" LE
+    const val UPLINK_MAGIC = 0x31555256 // "VRU1" LE
 
     const val AUTH_ROLE_POSE = 1
     const val AUTH_ROLE_VIDEO = 2
@@ -36,6 +37,17 @@ object Protocol {
     const val AUDIO_CODEC_PCM16 = 0
     const val AUDIO_CODEC_IMA_ADPCM = 1
     const val SYNC_PACKET_BYTES = 32
+    const val UPLINK_HEADER_BYTES = 24
+    const val UPLINK_MAX_PAYLOAD_BYTES = 65536
+
+    const val UPLINK_KIND_MIC_PCM16 = 1
+    const val UPLINK_KIND_MIC_ADPCM = 2
+    const val UPLINK_KIND_CAM_GRAY8 = 3
+    const val UPLINK_KIND_CAM_JPEG = 4
+
+    const val UPLINK_FLAG_END = 1 shl 0
+    const val UPLINK_FLAG_PTT = 1 shl 1
+    const val UPLINK_FLAG_DIM = 1 shl 2
 
     const val FLAG_KEYFRAME = 1 shl 0
     const val FLAG_CODEC_HEVC = 1 shl 1
@@ -124,6 +136,30 @@ object Protocol {
         buf.putLong(t1ClientNs)
         buf.putLong(t2HostNs)
         buf.putLong(t3HostNs)
+    }
+
+    fun packUplink(
+        streamKind: Int,
+        flags: Int,
+        seq: Int,
+        tsNs: Long,
+        payload: ByteArray,
+    ): ByteArray {
+        require(payload.size <= UPLINK_MAX_PAYLOAD_BYTES) {
+            "Uplink payload too large: ${payload.size} > $UPLINK_MAX_PAYLOAD_BYTES"
+        }
+        val out = ByteArray(UPLINK_HEADER_BYTES + payload.size)
+        val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putInt(UPLINK_MAGIC)
+        buf.putShort((streamKind and 0xFFFF).toShort())
+        buf.putShort((flags and 0xFFFF).toShort())
+        buf.putInt(seq)
+        buf.putInt(payload.size)
+        buf.putLong(tsNs)
+        if (payload.isNotEmpty()) {
+            payload.copyInto(out, destinationOffset = UPLINK_HEADER_BYTES)
+        }
+        return out
     }
 
     fun unpackCalibration(bytes: ByteArray): CalibrationPacket? {

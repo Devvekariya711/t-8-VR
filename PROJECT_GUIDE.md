@@ -55,27 +55,46 @@
   - Added visionOS-inspired `1280×720` (`~55°` FOV) stereo GL Glass **Control Center** (`MENU`), automatic phone-rendered **Disconnect Recovery Card**, peripheral top-rim alert banners, interruptible critically damped `UiSpring` motion, and subtle `UiSoundEngine` PCM cues ([SpatialUiTokens.kt](android-client/app/src/main/java/com/t8vr/client/SpatialUiTokens.kt), [SpatialSystemOverlay.kt](android-client/app/src/main/java/com/t8vr/client/SpatialSystemOverlay.kt)).
   - Added non-split **Out-of-Headset Flat Setup Lobby** ([PhoneSetupSheet.kt](android-client/app/src/main/java/com/t8vr/client/PhoneSetupSheet.kt)) with USB/Wi-Fi setup, optics/comfort toggles, and a `3 s` JioDive insertion countdown (auto-skipped via `--ez auto_enter_vr true` from `launcher.py`).
   - Added **Recline (Bed)** yaw+pitch recentering ([ImuTracker.kt](android-client/app/src/main/java/com/t8vr/client/ImuTracker.kt)), **Theater Black** lights-out void (`[B]` / `THEATER`), and **Movie Cursor Auto-Hide** (`2.0 s` normal / `1.0 s` Theater idle fade in [gaze_input.py](pc-host/gaze_input.py)).
+- **Phases 10–12 — Spatial Shell, Environments, Gallery, Spatial Audio & Freeform Windows (`Dec 12, 2026`):**
+  - **Phase 10:** `HOME_APPS` / `HOME_MEDIA` `3×2` paged glass grids (`P1Screens.kt`, `ThumbAtlas.kt`), 3-slot WGC `WINDOWS_MANAGER` (`window_capture.py`, `t8vr_capture.dll`), synced `_blur_backdrop`, and `~1 Hz` `sceneLuminance` (`15-min` A35 USB soak `SKIN 34.7 → 37.4 °C`, `Draw 3.95 ms` avg).
+  - **Phase 11:** `2048×1024` equirectangular `"studio"` / `"lounge"` / `"cinema"` / `"custom"` skyboxes (`skybox_env.py`), `Immersion` slider, `+0.364 ms` GPU edge-weighted Theater Ambient Lighting, FFmpeg-free still/`vr180`/`vr360` photo gallery, and `2.5D` depth cards (`depth_card.py`).
+  - **Phase 12:** Head-tracked binaural spatial audio (`t8vr_audio.dll` WASAPI loopback + `VRAU` downlink to `PhoneAudioSink.kt`), freeform `(yaw, pitch, distance, scale, curved)` shared-space windows (`Place Here`, `Panorama 3x`), `132°` Ultrawide preset, `VRS1` PTP clock sync (`clock_sync.py`), `17×17` `RGBA8` lens LUT (`lens_lut.py`), Win32↔Android clipboard sync, and `.mp4` clip recording (`captures/`).
+
+### Chapter 3 — Voice, Low-Heat Camera Passthrough, Hand Pinch & Seated 6DoF (Phase 13, `Dec 13, 2026`)
+> Preserves the **`60 Hz / 60 fps` Cool USB default** (`221 MHz` phone GPU, `3840×1776`, `30.0 Mbps` USB / `16.0 Mbps` Wi-Fi) with zero idle background threads or hardware handles when off:
+- **13.1 Phone-Mic Voice Commands & Dictation ([MicUplink.kt](android-client/app/src/main/java/com/t8vr/client/MicUplink.kt), [pc-host/voice_whisper.py](pc-host/voice_whisper.py)):** Captures `16 kHz` mono `VOICE_RECOGNITION` 4:1 IMA-ADPCM (`VRU1` `UPLINK_KIND_MIC_ADPCM`, zero camera heat) with `off` / `ptt` (`R1` hold or `KEYBD` `Win+H` toggle) / `vad` modes, isolated from camera uplink via `UplinkSendQueue` in `NetClient.kt` (preserving `UPLINK_FLAG_END`). Routes through local `whisper.cpp` (when installed) for shell commands (`"open media"`, `"recenter"`, `"open apps"`, `"open windows"`, `"peek on/off"`, `"play/pause"`), search, URL dictation, and `send_unicode_text` (gated on `input_integrity_blocked`).
+- **13.2 Seated Passthrough Peek & `F8` Immersion Blend ([PhoneCameraPipeline.kt](android-client/app/src/main/java/com/t8vr/client/PhoneCameraPipeline.kt), [VrGlRenderer.kt](android-client/app/src/main/java/com/t8vr/client/VrGlRenderer.kt), [pc-host/stereo_renderer.py](pc-host/stereo_renderer.py)):** Renders local Camera2 `SurfaceTexture` directly on GL Texture Unit 8 (`u_cam_tex`) with `resolvePassthroughBlend` (`Peek` / `Passthrough Blend` slider / `F8 Immersion Backdrop` with pure-black clear and `>= 0.035` punch-through guard) and `LumaDimStateMachine` automatic dim-room warning (`< 0.14` for `2000 ms`, clear `>= 0.18` for `2000 ms`) using **zero `VRU1` camera uplink** when only Peek/Backdrop is active.
+- **13.3 Low-FPS Hand-Pinch Ray ([pc-host/hand_pinch.py](pc-host/hand_pinch.py), [ThermalGovernor.kt](android-client/app/src/main/java/com/t8vr/client/ThermalGovernor.kt)):** Uplinks cropped/low-FPS camera frames (`<= 20 fps` USB / `<= 15 fps` Wi-Fi) into `MediaPipeHandDetector` (1-slot `HandPinchWorker`, `OneEuroFilter`, pinch hysteresis `<= 0.34` x2 / `>= 0.48`) -> `apply_hand_pinch_to_gaze`, with thermal step-down (`SKIN >= 38.5 °C -> 10 fps`, `>= 40.0 °C -> 0 fps`).
+- **13.4 Seated Visual-Inertial `6DoF` & Guardian ([pc-host/phone_vio_6dof.py](pc-host/phone_vio_6dof.py)):** Fuses `500 Hz` IMU SLERP (`PoseHistoryRing`) with IMU-derotated LK optical flow (plus optional `OpenVinsAdapter` IPC stub), stationary yaw-bias drift lock (`apply_yaw_bias_to_quat`), seated clamps (`|px|,|pz| <= 0.42 m`, `|py| <= 0.28 m`), `Guardian` boundary fade (`0.30..0.46 m`), and smooth `tau = 0.55 s` `3DoF` fallback on `"dark"`, `"low_features"`, or `"thermal"` (`SKIN >= 40.0 °C` / `thermalStatus >= 1`).
 
 ---
 
-## 3. What Remains (To Test / Future Ideas)
+## 3. What Remains (To Test / Optional Dependencies)
 
-### Ready for You to Run When Wanted
-1. **Live SteamVR & OpenXR Test (Phase 6.2):**
+### Ready for Hardware Sign-Off
+1. **Live SteamVR & OpenXR Test (Phase 9.1):**
    - `driver_t8vr.dll` is built and registered, **but Steam / SteamVR is not installed on this PC yet** (`steamvr_installed: false` from `steamvr_bridge.py --register`).
-   - Once you install **Steam + SteamVR** (AppID `250820`), launch SteamVR once and run:
+   - Once you install **Steam + SteamVR** (AppID `250820`), launch SteamVR once and run on AC power (RTX 4060):
      ```powershell
      powershell -NoProfile -ExecutionPolicy Bypass -File e:\time-pass\t-8-VR\steamvr-driver\validate_live_steamvr.ps1
      ```
-2. **Interactive Comfort Checks in Headset:**
-   - Try hands-free URL/text entry using **`KEYBD`** in a live browser window, playback of a real video with a `.srt` file, and a `60-min` sustained run at `120 Hz` if using Smooth mode.
+2. **Live A35 Headset Check (`RZCY82B1JHY`, Phase 9.2):**
+   - `RZCY82B1JHY` was disconnected during Phase 13 final verification. Reconnect and unlock the phone, install the freshly built `app-debug.apk`, and interactively test Phase 11–13 features in JioDive (skyboxes/gallery, `VRAU` spatial audio, Ultrawide, Voice PTT/VAD, Seated Peek/`F8` Backdrop + dim-room warning, Hand-Pinch ray, Seated `6DoF`/Guardian, and `BAT/SKIN/AP` + RTX 4060 thermal logs).
 
-### Future Backlog (When Needed Later)
-- **Spatial UI Wave 2+:** PC/Phone file & MediaStore gallery browser, App Library & `KEYBD` live search, and multi-window switching.
-- Lightweight low-FPS **on-phone camera `6DoF`** / hand gestures (minimal processing, no laptop webcam/markers).
-- External `5V` USB fan + graphite pad cooling mod for sustained `120 Hz`, per-eye measured lens distortion LUT mesh JSON, and multi-GPU / multi-phone profiles.
+### Optional Phase 13 Binaries, Models & Clean Fallbacks
+All Phase 13 Python engines degrade cleanly without crashing when optional external tools are absent:
+- **`whisper.cpp` (Phase 13.1 Voice Transcription):**
+  - Search order: `T8VR_WHISPER_BIN` env var -> `pc-host/bin/whisper-cli.exe` (or `main.exe` / `whisper-cli` / `main`) -> system `PATH`.
+  - Model search order: `T8VR_WHISPER_MODEL` env var -> `pc-host/models/ggml-tiny.en.bin` -> `pc-host/models/ggml-base.en.bin`.
+  - **Fallback when absent:** `WhisperCppEngine.available` is `False` and `transcribe_pcm16()` returns `""` cleanly (no crash; voice uplink remains safe to toggle).
+- **`MediaPipe Hands` (Phase 13.3 Hand-Pinch Ray):**
+  - Uses Python `mediapipe` (`mediapipe.solutions.hands`) in `.venv` if installed.
+  - **Fallback when absent:** `MediaPipeHandDetector.available` is `False` and `detect()` returns `None` cleanly without touching gaze mouse control.
+- **`OpenVINS` (Phase 13.4 Optional External VIO):**
+  - Search order: `T8VR_OPENVINS_PIPE` env var (existing named pipe / endpoint) or Python `ov_msckf` module (`VioManager`).
+  - **Fallback when absent:** `OpenVinsAdapter.available` is `False` and `PhoneVio6DoF` runs its built-in **`lk_imu`** tracker (IMU-derotated Lucas-Kanade optical flow + `500 Hz` `PoseHistoryRing` SLERP + `HeadPosKalmanFilter`).
 
-*(Note: Hard physical limits such as the Galaxy A35 `2340×1080` pixel density / screen-door effect, fixed JioDive lens spacing, `60 Hz` full-persistence blur vs `120 Hz` heat, and outside-in webcam `~50–100+ ms` position latency are documented honestly in [KNOWN_LIMITS.md](KNOWN_LIMITS.md).)*
+*(Note: Hard physical limits such as the Galaxy A35 `2340×1080` pixel density / screen-door effect, fixed JioDive lens spacing, `60 Hz` full-persistence blur vs `120 Hz` heat, monocular `1.8 m` seated `6DoF` parallax, and dim-room / thermal fallbacks are documented honestly in [KNOWN_LIMITS.md](KNOWN_LIMITS.md).)*
 
 ---
 
@@ -135,7 +154,15 @@
 - **`USB` / `WIFI`:**
   - **Tap:** Switch between USB (`127.0.0.1`) and 5 GHz Wi-Fi (auto-scans UDP `9946`).
   - **Long-press:** Opens dialog to type your PC's Wi-Fi IP manually.
-- **`MENU`:** Opens/closes the world-anchored stereo Glass **Control Center** (`Controls` tab: `Recenter View`, `Recline (Bed)`, `Theater Black`, `Movie Cursor`, `Gaze Keyboard`, `60Hz/120Hz`; `Display` tab: `IPD`, `Zoom`, `CAS`, `Bright`; `Comfort` tab: `Thermal Gov`, `20m Break`, `Solid Glass`, `Reduce Motion`, `Color-Blind`, `Reset JioDive Fit`) — hover `850 ms` for dwell or tap to select (`VR MENU` button inside `KEYBD` also opens it).
+- **`MENU`:** Opens/closes the world-anchored stereo Glass **Control Center** (header includes quick buttons **`cc:voice`** to toggle `Off`/`PTT` voice uplink and **`cc:peek`** to toggle Seated Camera Peek; `Controls` tab: `Recenter View`, `Recline (Bed)`, `Theater Black`, `Movie Cursor`, `Gaze Keyboard`, `60Hz/120Hz`; `Settings` 5 tabs: `Optics`, `Display`, `Comfort`, `System`, and **`Sensors`**) — hover `850 ms` for dwell or tap to select (`VR MENU` button inside `KEYBD` also opens it).
+  - **`Settings -> Sensors` (`st:*`):**
+    - `Voice Mic` (`st:voice_mode`): Cycles `Off` -> `PTT (R1)` -> `Auto VAD` (phone mic `16 kHz` IMA-ADPCM uplink).
+    - `Cam Peek` (`st:peek`): Toggles seated phone-camera passthrough peek (`85%` default blend when slider is `0%`).
+    - `Passthrough Blend` (`st:cam_mix`): `0–100%` live camera passthrough mix slider (mutually exclusive with `F8 Immersion Backdrop` when Peek is off).
+    - `F8 Immersion Backdrop` (`st:cam_imm`): Blends phone camera into the black environment void as you turn down the `Immersion` slider (`0–90%`, `>= 0.035` punch-through guard).
+    - `Hand Pinch Ray` (`st:hand_pinch`): Toggles low-FPS (`<= 20 fps` USB / `<= 15 fps` Wi-Fi) camera uplink for `MediaPipe` thumb-index pinch clicking.
+    - `Seated Cam 6DoF` (`st:cam_6dof`) & `Recenter 6DoF` (`st:cam_recenter`): Toggles seated VIO translation + `Guardian` boundary (`0.30..0.46 m`) and recenters origin.
+    - `Cam / Skin` (`st:cam_status`): Live status readout (`<fps>fps · <skin>°C · 6DoF/3DoF`).
 - **`SETUP`:** Opens the flat out-of-headset **Phone Setup Lobby** (`PhoneSetupSheet`).
 - **`FIT`:** Opens/closes the quick calibration & tuning drawer at the top of the screen.
 - **`KEYBD` / `KEYBD*`:** Opens/closes the world-locked stereoscopic QWERTY keyboard (automatically pauses Windows desktop gaze cursor while open).
@@ -158,7 +185,7 @@
 ### D. In-VR Gaze Keyboard (`KEYBD`) Keys
 
 - **Hover for `650 ms`** (or short-tap JioDive button / `A` / `R2`) to trigger any key.
-- **`Win+H` (top left):** Launches Windows Voice Typing (`LWin + H chord`) on your PC.
+- **`Win+H` / Voice Button (top left, `MIC`):** When `Voice Mic` is `Off`, launches Windows Voice Typing (`LWin + H` chord) on your PC. When `Voice Mic` is `PTT (R1)` or `Auto VAD`, toggles/activates phone-mic Whisper voice capture directly.
 - **`DWELL:ON`:** Header toggle to switch dwell-clicking on/off inside the overlay.
 - **`X CLOSE` (top right):** Closes the keyboard and resumes desktop gaze mouse control.
 - **`BKSP`, `<-`, `->`:** Support hold-repeat every `450 ms`.
@@ -177,7 +204,7 @@
 | **`L2` (`> 0.55`)** | **Right Click** (Desktop) / **Grip** (SteamVR) |
 | **`X` / `Media Play-Pause`** | **Double Click** (Desktop), **Play/Pause** (Media), **Trigger+A** (SteamVR) |
 | **`L1` / `Search`** | Toggle **Gaze `KEYBD`** open/closed |
-| **`R1`** | Trigger **Windows Dictation (`Win+H`)** |
+| **`R1`** | Trigger **Windows Dictation (`Win+H`)** when `Voice Mic` is `Off`; **Push-to-Talk (hold)** for phone-mic Whisper voice when `Voice Mic` is `PTT (R1)` |
 | **`Y` / `Start`** | **Recenter** Yaw & SteamVR |
 | **`Select` / `Menu`** | **`Esc` key** (Desktop) / **SteamVR System Menu** |
 | **`D-Pad Up / Down` / `Left Stick Y` / `Hat Y`** | **Vertical Scroll** (`120 ms` repeat rate on axes) |
@@ -200,7 +227,13 @@
   ```powershell
   e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py "D:\path\to\video_180_sbs.mp4"
   ```
-- **Run PC Automated Test Suite:**
+- **Run PC Automated Test Suite (`137/137` — run on AC power / High-Performance GPU for RTX 4060 `ModernGL` tests):**
   ```powershell
   e:\time-pass\t-8-VR\.venv\Scripts\pytest.exe -v e:\time-pass\t-8-VR\pc-host\tests
+  ```
+- **Run Android Unit Tests (`31/31`) & Build Debug APK:**
+  ```powershell
+  Push-Location e:\time-pass\t-8-VR\android-client
+  & "$env:USERPROFILE\.gradle\wrapper\dists\gradle-9.5.0-all\aca6g93cdtcf0oapcfka748qh\gradle-9.5.0\bin\gradle.bat" testDebugUnitTest assembleDebug --no-daemon
+  Pop-Location
   ```

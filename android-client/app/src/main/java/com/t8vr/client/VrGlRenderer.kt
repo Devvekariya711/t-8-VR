@@ -55,6 +55,7 @@ class VrGlRenderer(
     @Volatile var menuRenderer: MenuRenderer? = null
     var onKeyboardOutcome: ((VrKeyboardOverlay.KeyOutcome) -> Unit)? = null
     var onSpatialAction: ((SpatialSystemOverlay.Action) -> Unit)? = null
+    var onCameraSurfaceReady: (() -> Unit)? = null
     private val kbAnchorPose = floatArrayOf(1f, 0f, 0f, 0f)
     private val kbRelRot = FloatArray(9)
     @Volatile private var kbAnchorPending = false
@@ -70,10 +71,25 @@ class VrGlRenderer(
     private var surfaceTexture: SurfaceTexture? = null
     private var videoSurface: Surface? = null
     private var oesTexId = 0
+    private val camLock = Object()
+    private var camOesTexId = 0
+    @Volatile private var camSurfaceTexture: SurfaceTexture? = null
+    @Volatile private var camBlend = 0f
+    @Volatile private var camMode = 0
+    @Volatile var cameraDisplayRotation = Surface.ROTATION_90
+    private val camStMatrix = FloatArray(16)
+    private var camHasFrame = false
+    private var loggedCamMatrix = false
     private var program = 0
     private var loggedGlError = false
 
     private var uStMatrixLoc = -1
+    private var uCamTexLoc = -1
+    private var uCamStMatrixLoc = -1
+    private var uCamBlendLoc = -1
+    private var uCamModeLoc = -1
+    private var uCamEyeConvLoc = -1
+    private var uCamRotStepsLoc = -1
     private var uEyeIndexLoc = -1
     private var uAtwEnabledLoc = -1
     private var uLensWarpEnabledLoc = -1
@@ -159,6 +175,16 @@ class VrGlRenderer(
         val st = SurfaceTexture(oesTexId)
         surfaceTexture = st
 
+        val camIds = IntArray(1)
+        GLES30.glGenTextures(1, camIds, 0)
+        camOesTexId = camIds[0]
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, camOesTexId)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        Matrix.setIdentityM(camStMatrix, 0)
+
         val kbIds = IntArray(1)
         GLES30.glGenTextures(1, kbIds, 0)
         kbTexId = kbIds[0]
@@ -227,6 +253,18 @@ class VrGlRenderer(
         uLutGridNLoc = GLES30.glGetUniformLocation(program, "u_lut_grid_n")
         uLutLeftTexLoc = GLES30.glGetUniformLocation(program, "u_lut_left")
         uLutRightTexLoc = GLES30.glGetUniformLocation(program, "u_lut_right")
+        uCamTexLoc = GLES30.glGetUniformLocation(program, "u_cam_tex")
+        uCamStMatrixLoc = GLES30.glGetUniformLocation(program, "u_cam_st_matrix")
+        uCamBlendLoc = GLES30.glGetUniformLocation(program, "u_cam_blend")
+        uCamModeLoc = GLES30.glGetUniformLocation(program, "u_cam_mode")
+        uCamEyeConvLoc = GLES30.glGetUniformLocation(program, "u_cam_eye_conv")
+        uCamRotStepsLoc = GLES30.glGetUniformLocation(program, "u_cam_rot_steps")
+
+        GLES30.glUseProgram(program)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE8)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, camOesTexId)
+        GLES30.glUniform1i(uCamTexLoc, 8)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
         menuRenderer?.initGl()
 
@@ -234,11 +272,51 @@ class VrGlRenderer(
         val surf = Surface(st)
         videoSurface = surf
         onSurfaceReady(surf)
+        onCameraSurfaceReady?.invoke()
     }
 
     fun releaseSurface() {
+        detachCameraSurfaceTexture()
         videoSurface?.release()
         videoSurface = null
+    }
+
+    fun attachCameraSurfaceTexture(width: Int = 640, height: Int = 480): SurfaceTexture? {
+        synchronized(camLock) {
+            if (camOesTexId == 0) return null
+            camSurfaceTexture?.let { existing ->
+                existing.setDefaultBufferSize(width.coerceAtLeast(64), height.coerceAtLeast(64))
+                return existing
+            }
+            val st = SurfaceTexture(camOesTexId)
+            st.setDefaultBufferSize(width.coerceAtLeast(64), height.coerceAtLeast(64))
+            Matrix.setIdentityM(camStMatrix, 0)
+            camHasFrame = false
+            loggedCamMatrix = false
+            camSurfaceTexture = st
+            return st
+        }
+    }
+
+    fun detachCameraSurfaceTexture() {
+        synchronized(camLock) {
+            val st = camSurfaceTexture
+            camSurfaceTexture = null
+            if (st != null) {
+                try {
+                    st.release()
+                } catch (_: Exception) {
+                }
+            }
+            Matrix.setIdentityM(camStMatrix, 0)
+            camHasFrame = false
+            loggedCamMatrix = false
+        }
+    }
+
+    fun setCameraPassthroughState(blend: Float, mode: Int) {
+        camBlend = blend.coerceIn(0f, 1f)
+        camMode = mode.coerceIn(0, 1)
     }
 
     /** Upload a per-eye bilinear LUT mesh (`pts = [su0, sv0, ...]` length `2 * gridN * gridN`). */
@@ -300,6 +378,21 @@ class VrGlRenderer(
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
         } catch (_: Exception) {
+        }
+
+        val activeCamBlend = if (camSurfaceTexture != null) camBlend else 0f
+        if (activeCamBlend > 0.01f) {
+            synchronized(camLock) {
+                val camSt = camSurfaceTexture
+                if (camSt != null) {
+                    try {
+                        camSt.updateTexImage()
+                        camSt.getTransformMatrix(camStMatrix)
+                        if (camSt.timestamp != 0L) camHasFrame = true
+                    } catch (_: Exception) {
+                    }
+                }
+            }
         }
 
         val tsNs = st.timestamp
@@ -434,8 +527,24 @@ class VrGlRenderer(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE6)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uiTexId)
         GLES30.glUniform1i(uUiTexLoc, 6)
+        // Always bind u_cam_tex on unit 8 even when u_cam_blend == 0 to prevent Mali-G68 0x502 errors.
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE8)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, camOesTexId)
+        GLES30.glUniform1i(uCamTexLoc, 8)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        val camRotSteps = cameraRotationSteps(cameraDisplayRotation)
+        if (!loggedCamMatrix && camHasFrame && activeCamBlend > 0f && camMode > 0) {
+            loggedCamMatrix = true
+            Log.i(
+                "T8VR_CAM",
+                "camRot=$cameraDisplayRotation steps=$camRotSteps stM=${camStMatrix.joinToString(",") { String.format(java.util.Locale.US, "%.3f", it) }}",
+            )
+        }
         GLES30.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
+        GLES30.glUniformMatrix4fv(uCamStMatrixLoc, 1, false, camStMatrix, 0)
+        GLES30.glUniform1f(uCamBlendLoc, activeCamBlend)
+        GLES30.glUniform1i(uCamModeLoc, camMode)
+        GLES30.glUniform1i(uCamRotStepsLoc, camRotSteps)
         GLES30.glUniform1i(uAtwEnabledLoc, if (atwEnabled) 1 else 0)
         GLES30.glUniform1i(uLensWarpEnabledLoc, if (lensWarpEnabled) 1 else 0)
         GLES30.glUniformMatrix3fv(uDeltaRotLoc, 1, false, deltaRot, 0)
@@ -534,10 +643,12 @@ class VrGlRenderer(
         val halfW = viewW / 2
         GLES30.glViewport(0, 0, halfW, viewH)
         GLES30.glUniform1i(uEyeIndexLoc, 0)
+        GLES30.glUniform1f(uCamEyeConvLoc, -0.014f)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
         GLES30.glViewport(halfW, 0, viewW - halfW, viewH)
         GLES30.glUniform1i(uEyeIndexLoc, 1)
+        GLES30.glUniform1f(uCamEyeConvLoc, 0.014f)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
         GLES30.glDisableVertexAttribArray(0)
@@ -645,6 +756,14 @@ class VrGlRenderer(
             return out
         }
 
+        /** Maps Display Surface.ROTATION_* to camera UV clockwise 90° steps (3 = left 90° / CCW). */
+        fun cameraRotationSteps(displayRotation: Int): Int = when (displayRotation) {
+            Surface.ROTATION_90 -> 3
+            Surface.ROTATION_270 -> 1
+            Surface.ROTATION_180 -> 2
+            else -> 0
+        }
+
         /** Generate and upload default radial LUT mesh points matching optical parameters. */
         fun generateRadialLutMesh(gridN: Int, k1: Float, k2: Float, zoom: Float, eyeAspect: Float, eyeSign: Float): FloatArray {
             val pts = FloatArray(gridN * gridN * 2)
@@ -718,6 +837,12 @@ uniform int u_lut_enabled;
 uniform int u_lut_grid_n;
 uniform sampler2D u_lut_left;
 uniform sampler2D u_lut_right;
+uniform samplerExternalOES u_cam_tex;
+uniform mat4 u_cam_st_matrix;
+uniform float u_cam_blend;
+uniform int u_cam_mode;
+uniform float u_cam_eye_conv;
+uniform int u_cam_rot_steps;
 
 in vec2 v_ndc;
 out vec4 frag_color;
@@ -865,6 +990,37 @@ void main() {
     }
 
     col.rgb = applyColorBlind(col.rgb, u_cb_mode);
+
+    if (u_cam_blend > 0.01) {
+        vec2 p_cam = p_base;
+        if (u_lens_warp_enabled == 1) {
+            p_cam *= dist_scale;
+        }
+        p_cam /= max(u_zoom, 0.25);
+        vec2 camUv = (p_cam * (u_tan_view / u_tan_render)) * 0.5 + 0.5;
+        camUv.x += u_cam_eye_conv;
+        vec3 camCol = vec3(0.0);
+        if (camUv.x >= 0.0 && camUv.x <= 1.0 && camUv.y >= 0.0 && camUv.y <= 1.0) {
+            vec2 rotCamUv = camUv;
+            if (u_cam_rot_steps == 1) {
+                rotCamUv = vec2(1.0 - camUv.y, camUv.x);
+            } else if (u_cam_rot_steps == 2) {
+                rotCamUv = vec2(1.0 - camUv.x, 1.0 - camUv.y);
+            } else if (u_cam_rot_steps == 3) {
+                rotCamUv = vec2(camUv.y, 1.0 - camUv.x);
+            }
+            vec2 camStUv = (u_cam_st_matrix * vec4(rotCamUv, 0.0, 1.0)).xy;
+            camCol = applyColorBlind(texture(u_cam_tex, camStUv).rgb, u_cb_mode);
+        }
+        float camAlpha = clamp(u_cam_blend, 0.0, 1.0);
+        if (u_cam_mode == 0) {
+            float bgMask = 1.0 - step(0.03, max(col.r, max(col.g, col.b)));
+            col.rgb = mix(col.rgb, camCol, bgMask * camAlpha);
+        } else {
+            col.rgb = mix(col.rgb, camCol, camAlpha);
+        }
+    }
+
     col.rgb *= u_ui_parent_dim;
 
     // World-locked visionOS-style Glass System UI (Control Center, Optics, Disconnect Recovery, Rim Alerts)

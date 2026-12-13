@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from desktop_capture import DesktopCapturer
-from gaze_input import GazeMouseController
+from gaze_input import GazeHit, GazeMouseController
+from hand_pinch import HandPinchWorker, PinchState
 from media_player import MEDIA_LAYOUTS, MediaPlayer
 from media_session import MediaSession
 from nvenc_encoder import NvencZeroLatencyEncoder
@@ -66,6 +67,12 @@ from protocol import (
     POSE_PORT,
     POSE_STRUCT,
     SYNC_MAGIC,
+    UPLINK_FLAG_END,
+    UPLINK_KIND_CAM_GRAY8,
+    UPLINK_KIND_CAM_JPEG,
+    UPLINK_KIND_MIC_ADPCM,
+    UPLINK_KIND_MIC_PCM16,
+    UPLINK_MAGIC,
     VIDEO_PORT,
     CalibrationPacket,
     ClockSyncPacket,
@@ -87,6 +94,8 @@ from steamvr_bridge import (
 )
 from stereo_renderer import StereoTestRenderer
 from subtitles import SrtSubtitleTrack, SubtitleOverlayRasterizer, find_adjacent_srt
+from phone_vio_6dof import PhoneVio6DoF, apply_yaw_bias_to_quat
+from voice_whisper import VoiceUplinkSession
 from webcam_6dof import WebcamService
 from wifi_auth import (
     AUTH_ROLE_POSE,
@@ -197,6 +206,24 @@ class ContentState:
     sv_buttons: int = 0
     sv_button_until: float = 0.0
     sv_recenter_seq: int = 0
+    # Phase 13 state fields (all default OFF/idle; peek_enabled remains dedicated to --peek laptop webcam)
+    phone_peek: bool = False
+    voice_mode: str = "off"
+    cam_mix: float = 0.0
+    cam_backdrop: bool = False
+    hand_pinch: bool = False
+    cam_6dof: bool = False
+    cam_6dof_tracking: bool = False
+    cam_6dof_fallback: str = ""
+    cam_fps: int = 0
+    cam_fps_received: bool = False
+    skin_c: float = 0.0
+    dim_room: bool = False
+    voice_backend: str = "unavailable"
+    last_voice_text: str = ""
+    voice_seq: int = 0
+    voice_ui_action: str = ""
+    voice_search_query: str = ""
 
 
 def _apply_theater_mode(content: ContentState, enabled: bool) -> None:
@@ -210,6 +237,205 @@ def _apply_theater_mode(content: ContentState, enabled: bool) -> None:
             content.immersion = 0.0
         if content.environment == "cinema":
             content.environment = content.prev_environment or "studio"
+
+
+class PhoneVioWorker:
+    """Lazy 1-slot latest-wins worker for `PhoneVio6DoF`; zero threads until `start()`."""
+
+    def __init__(self, vio: PhoneVio6DoF) -> None:
+        self.vio = vio
+        self._cv = threading.Condition()
+        self._pending: tuple[int, int, int, int, bytes] | None = None
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        if self.running:
+            return
+        self._stop_ev.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="PhoneVioWorker", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_ev.set()
+        with self._cv:
+            self._pending = None
+            self._cv.notify_all()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+        self._thread = None
+
+    def submit_uplink(self, stream_kind: int, flags: int, seq: int, ts_ns: int, payload: bytes) -> None:
+        with self._cv:
+            self._pending = (stream_kind, flags, seq, ts_ns, bytes(payload))
+            self._cv.notify()
+
+    def _run_loop(self) -> None:
+        while not self._stop_ev.is_set():
+            with self._cv:
+                while self._pending is None and not self._stop_ev.is_set():
+                    self._cv.wait(timeout=0.1)
+                if self._stop_ev.is_set():
+                    break
+                item = self._pending
+                self._pending = None
+            if item is None:
+                continue
+            stream_kind, flags, seq, ts_ns, payload = item
+            self.vio.process_uplink(stream_kind, flags, seq, ts_ns, payload)
+
+
+class VoiceUplinkWorker:
+    """Lazy bounded worker offloading VRU1 mic buffering/transcription from pose socket."""
+
+    def __init__(self, session: VoiceUplinkSession, menu_service: MenuService | None = None) -> None:
+        self.session = session
+        self.menu_service = menu_service
+        self._q: queue.Queue[tuple[int, int, int, int, bytes, bool, bool]] = queue.Queue(maxsize=256)
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        with self._lock:
+            if self.running:
+                return
+            self._stop_ev.clear()
+            self._thread = threading.Thread(target=self._run_loop, name="VoiceUplinkWorker", daemon=True)
+            self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_ev.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+        self._thread = None
+        while not self._q.empty():
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+
+    def submit(
+        self,
+        stream_kind: int,
+        flags: int,
+        seq: int,
+        ts_ns: int,
+        payload: bytes,
+        *,
+        kb_active: bool = False,
+        search_active: bool = False,
+    ) -> None:
+        if not self.running:
+            self.start()
+        try:
+            self._q.put_nowait((stream_kind, flags, seq, ts_ns, bytes(payload), kb_active, search_active))
+        except queue.Full:
+            try:
+                self._q.get_nowait()
+                self._q.put_nowait((stream_kind, flags, seq, ts_ns, bytes(payload), kb_active, search_active))
+            except queue.Empty:
+                pass
+
+    def _run_loop(self) -> None:
+        while not self._stop_ev.is_set():
+            try:
+                stream_kind, flags, seq, ts_ns, payload, kb_active, search_active = self._q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            intent = self.session.feed_frame(
+                stream_kind, flags, seq, ts_ns, payload,
+                kb_active=kb_active, search_active=search_active,
+            )
+            if intent is not None and self.menu_service is not None:
+                self.menu_service.apply_voice_intent(intent)
+
+
+def dispatch_uplink_packet(
+    raw_pkt: tuple[int, int, int, int, bytes],
+    content_lock: threading.Lock,
+    content: ContentState,
+    *,
+    voice_session: VoiceUplinkSession | None = None,
+    menu_service: MenuService | None = None,
+    hand_pinch: HandPinchWorker | None = None,
+    phone_vio: PhoneVio6DoF | None = None,
+    vio_worker: PhoneVioWorker | None = None,
+    voice_worker: VoiceUplinkWorker | None = None,
+) -> None:
+    """Route decoded VRU1 `(stream_kind, flags, seq, ts_ns, payload)` without blocking pose ingestion."""
+    stream_kind, flags, seq, ts_ns, payload = raw_pkt
+    if stream_kind in (UPLINK_KIND_MIC_PCM16, UPLINK_KIND_MIC_ADPCM):
+        with content_lock:
+            v_mode = content.voice_mode
+            kb_act = content.kb_active
+            search_act = content.capture_owner == "local_keyboard"
+        sess = voice_session if voice_session is not None else (menu_service.voice_session if menu_service is not None else None)
+        if sess is None or (v_mode == "off" and not (flags & UPLINK_FLAG_END)):
+            return
+        if voice_worker is not None:
+            voice_worker.submit(
+                stream_kind, flags, seq, ts_ns, payload,
+                kb_active=kb_act, search_active=search_act,
+            )
+        else:
+            intent = sess.feed_frame(
+                stream_kind, flags, seq, ts_ns, payload,
+                kb_active=kb_act, search_active=search_act,
+            )
+            if intent is not None and menu_service is not None:
+                menu_service.apply_voice_intent(intent)
+        return
+
+    if stream_kind in (UPLINK_KIND_CAM_GRAY8, UPLINK_KIND_CAM_JPEG):
+        with content_lock:
+            want_pinch = content.hand_pinch
+            want_6dof = content.cam_6dof
+        if want_pinch and hand_pinch is not None and hand_pinch.available:
+            hand_pinch.submit_uplink(stream_kind, flags, seq, ts_ns, payload)
+        if want_6dof:
+            if vio_worker is not None:
+                vio_worker.submit_uplink(stream_kind, flags, seq, ts_ns, payload)
+            elif phone_vio is not None:
+                phone_vio.process_uplink(stream_kind, flags, seq, ts_ns, payload)
+
+
+def apply_hand_pinch_to_gaze(
+    pinch_st: PinchState,
+    gaze: GazeMouseController,
+    renderer: StereoTestRenderer,
+    *,
+    gaze_on: bool,
+    gaze_follow: bool,
+    kb_open: bool,
+    menu_active: bool,
+    input_integrity_blocked: bool,
+) -> bool:
+    """Arbitrate hand-pinch ray over head-gaze when hand is detected; returns True if hand drove cursor."""
+    if not pinch_st.detected:
+        return False
+    renderer.gaze_uv = (pinch_st.u, pinch_st.v)
+    renderer.gaze_active = 1.0 if (gaze_on and not kb_open) else 0.0
+    hit = GazeHit(hit=True, u=pinch_st.u, v=pinch_st.v)
+    gaze.last_hit = hit
+    if gaze.enabled and gaze_follow and not kb_open:
+        px, py = gaze._target_pixel(hit)
+        if gaze._last_set_pos is None or abs(px - gaze._last_set_pos[0]) >= 2 or abs(py - gaze._last_set_pos[1]) >= 2:
+            gaze.backend.move_cursor(px, py)
+            gaze._last_set_pos = (px, py)
+    if pinch_st.just_pressed and not menu_active and not kb_open and not input_integrity_blocked:
+        gaze.perform_click("left")
+    return True
 
 
 def sample_y_luma_01(y_buf: bytes | bytearray | memoryview) -> float:
@@ -323,6 +549,21 @@ class RenderSlot:
     qy: float = 0.0
     qz: float = 0.0
     render_ms: float = 0.0
+
+
+@dataclass(slots=True)
+class EncodedSlot:
+    frame_id: int
+    seq_id: int
+    echo_ts: int
+    qw: float
+    qx: float
+    qy: float
+    qz: float
+    render_ms: float
+    enc_ms: float
+    payload: bytes
+    is_key: bool
 
 
 _ADB_SERVER_PORT = 5037
@@ -659,6 +900,11 @@ def _serve_pose_connection(
     stop_ev: threading.Event,
     idle_timeout_s: float = 10.0,
     menu_service: MenuService | None = None,
+    hand_pinch: HandPinchWorker | None = None,
+    phone_vio: PhoneVio6DoF | None = None,
+    vio_worker: PhoneVioWorker | None = None,
+    voice_session: VoiceUplinkSession | None = None,
+    voice_worker: VoiceUplinkWorker | None = None,
 ) -> None:
     print(f"[pose] client connected from {addr}")
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -733,6 +979,18 @@ def _serve_pose_connection(
                         t3_host_ns=time.perf_counter_ns(),
                     ).pack()
                     conn.sendall(reply)
+                elif magic == UPLINK_MAGIC:
+                    dispatch_uplink_packet(
+                        raw_pkt,
+                        content_lock,
+                        content,
+                        voice_session=voice_session,
+                        menu_service=menu_service,
+                        hand_pinch=hand_pinch,
+                        phone_vio=phone_vio,
+                        vio_worker=vio_worker,
+                        voice_worker=voice_worker,
+                    )
                 elif menu_negotiated and menu_service is not None:
                     menu_service.receive(conn, magic, raw_pkt)
                 else:
@@ -756,11 +1014,20 @@ def _serve_pose_connection(
                     sv_rec = content.sv_recenter_seq
                     px, py, pz = content.pos_x, content.pos_y, content.pos_z
                     has_6 = content.has_6dof
-                opentrack.send_quat(qw, qx, qy, qz, pos_x_m=px, pos_y_m=py, pos_z_m=pz)
+                    want_aruco_6 = content.track_6dof
+                    want_cam_6dof = content.cam_6dof
+                q_out = (qw, qx, qy, qz)
+                if want_cam_6dof and phone_vio is not None:
+                    phone_vio.update_imu_quat(qw, qx, qy, qz, latest_pose.client_ts_ns)
+                    if not want_aruco_6:
+                        yb = phone_vio.get_pose_state().yaw_bias_deg
+                        if abs(yb) > 1e-4:
+                            q_out = apply_yaw_bias_to_quat(q_out, yb)
+                opentrack.send_quat(*q_out, pos_x_m=px, pos_y_m=py, pos_z_m=pz)
                 with calib_lock:
                     ipd_m = calib.cam_ipd_mm * 0.001
                 steamvr.write_pose(
-                    qw, qx, qy, qz,
+                    *q_out,
                     buttons=sv_btn,
                     recenter_seq=sv_rec,
                     ipd_m=ipd_m,
@@ -783,8 +1050,14 @@ def _serve_pose_connection(
                 sv_rec = content.sv_recenter_seq
                 px, py, pz = content.pos_x, content.pos_y, content.pos_z
                 has_6 = content.has_6dof
+                want_aruco_6 = content.track_6dof
+                want_cam_6dof = content.cam_6dof
             with pose_lock:
                 qw, qx, qy, qz = pose.qw, pose.qx, pose.qy, pose.qz
+            if want_cam_6dof and not want_aruco_6 and phone_vio is not None:
+                yb = phone_vio.get_pose_state().yaw_bias_deg
+                if abs(yb) > 1e-4:
+                    qw, qx, qy, qz = apply_yaw_bias_to_quat((qw, qx, qy, qz), yb)
             steamvr.write_pose(qw, qx, qy, qz, buttons=0, recenter_seq=sv_rec, ipd_m=ipd_m, px=px, py=py, pz=pz, has_6dof=has_6)
         try:
             conn.close()
@@ -809,6 +1082,11 @@ def _pose_accept_loop(
     rate_limiter: AuthRateLimiter | None = None,
     idle_timeout_s: float = 10.0,
     menu_service: MenuService | None = None,
+    hand_pinch: HandPinchWorker | None = None,
+    phone_vio: PhoneVio6DoF | None = None,
+    vio_worker: PhoneVioWorker | None = None,
+    voice_session: VoiceUplinkSession | None = None,
+    voice_worker: VoiceUplinkWorker | None = None,
 ) -> None:
     srv.settimeout(0.5)
     while not stop_ev.is_set():
@@ -833,6 +1111,7 @@ def _pose_accept_loop(
                 conn, addr, pose_lock, pose, pose_sock_holder,
                 calib_lock, calib, content_lock, content,
                 gaze, steamvr, opentrack, stop_ev, idle_timeout_s, menu_service,
+                hand_pinch, phone_vio, vio_worker, voice_session, voice_worker,
             ),
             daemon=True,
         ).start()
@@ -1324,17 +1603,6 @@ def run_server(
     if "NVIDIA" not in renderer.gl_renderer.upper():
         print("[gpu] WARNING: GL context is not on NVIDIA GPU; check Optimus / SHIM_MCCOMPAT.")
 
-    encoder = NvencZeroLatencyEncoder(
-        width=width,
-        height=height,
-        fps=fps,
-        bitrate_mbps=bitrate_mbps,
-        codec=codec,
-        preset=preset,
-        gop_sec=1.0 if is_wifi else 2.0,
-    )
-    print(f"[enc] {codec}_nvenc {width}x{height}@{fps}fps CBR {bitrate_mbps:.1f} Mbps preset={preset}")
-
     pose_srv = _bind_tcp_listener(bind_host, POSE_PORT)
     video_srv = _bind_tcp_listener(bind_host, VIDEO_PORT)
 
@@ -1407,12 +1675,18 @@ def run_server(
     clock_sync = ClockSyncEstimator()
     clipboard_sync = ClipboardSyncService()
     clip_recorder = ClipRecorder()
+    voice_session = VoiceUplinkSession()
+    hand_pinch_worker = HandPinchWorker()
+    phone_vio = PhoneVio6DoF()
+    vio_worker = PhoneVioWorker(phone_vio)
     menu = MenuService(
         content, content_lock, calib, calib_lock, save_calib, gaze,
         opentrack, stop_ev, quality, windows=windows,
         clipboard=clipboard_sync, recorder=clip_recorder,
         device_resolver=resolve_device_profile, clock_sync=clock_sync,
+        voice_session=voice_session,
     )
+    voice_worker = VoiceUplinkWorker(voice_session, menu)
     last_broadcast_calib_seq = calib.seq
     was_recording = False
     cfg_skybox = str(menu.library.config.get("skybox", "") or "").strip()
@@ -1424,20 +1698,40 @@ def run_server(
                 content.environment = "custom"
                 content.prev_environment = "custom"
     skybox_loader = SkyboxLoader(max_edge=min(4096, renderer.max_tex_size))
-    encoder.maximum_bitrate_mbps = quality.maximum
-    encoder.set_bitrate_mbps(min(bitrate_mbps, quality.maximum))
-
-    # Double-buffer queues so GPU render & NVENC encode run concurrently
-    free_q: queue.Queue[RenderSlot] = queue.Queue(maxsize=2)
-    ready_q: queue.Queue[RenderSlot] = queue.Queue(maxsize=2)
+    # Own NvencZeroLatencyEncoder strictly on Thread 2 (_encode_send_loop) and pass CPU
+    # RenderSlot buffers over free_q/enc_q so GL and NVENC run in parallel without
+    # cross-thread CUDA context locks while keeping GPU P0 memory clocks warm.
     y_len = width * height
     uv_len = width * (height // 2)
-    free_q.put(RenderSlot(bytearray(y_len), bytearray(uv_len)))
-    free_q.put(RenderSlot(bytearray(y_len), bytearray(uv_len)))
+    free_q: queue.Queue[RenderSlot] = queue.Queue()
+    for _ in range(3):
+        free_q.put(RenderSlot(bytearray(y_len), bytearray(uv_len)))
+    enc_q: queue.Queue[RenderSlot] = queue.Queue(maxsize=2)
+    enc_ready_ev = threading.Event()
+    enc_init_err: list[BaseException | None] = [None]
 
     codec_flag = FLAG_CODEC_HEVC if codec == "hevc" else 0
 
     def _encode_send_loop() -> None:
+        encoder: NvencZeroLatencyEncoder | None = None
+        try:
+            encoder = NvencZeroLatencyEncoder(
+                width=width,
+                height=height,
+                fps=fps,
+                bitrate_mbps=bitrate_mbps,
+                codec=codec,
+                preset=preset,
+                gop_sec=1.0 if is_wifi else 2.0,
+            )
+            encoder.maximum_bitrate_mbps = quality.maximum
+            encoder.set_bitrate_mbps(min(bitrate_mbps, quality.maximum))
+        except BaseException as exc:
+            enc_init_err[0] = exc
+            enc_ready_ev.set()
+            return
+        enc_ready_ev.set()
+
         stat_t0 = time.perf_counter()
         stat_frames = 0
         stat_bytes = 0
@@ -1445,108 +1739,150 @@ def run_server(
         stat_enc_ms = 0.0
         stat_tx_ms = 0.0
         last_pose_pkts = 0
-        base_bps = float(bitrate_mbps)
-        cur_bps = base_bps
-        slow_tx_streak = 0
-        fast_tx_streak = 0
+        cur_bps = float(bitrate_mbps)
+        desired_max = float(quality.maximum)
+        desired_bps = float(min(bitrate_mbps, quality.maximum))
+        last_seq = 0
+        was_connected = False
+        idle_since = time.monotonic()
 
-        while not stop_ev.is_set():
-            try:
-                slot = ready_q.get(timeout=0.1)
-            except queue.Empty:
-                continue
-
-            with client_lock:
-                v_sock = client_holder["sock"]
-
-            if v_sock is None:
-                free_q.put(slot)
-                continue
-
-            need_idr = force_idr_ev.is_set()
-            if need_idr:
-                force_idr_ev.clear()
-
-            t_e0 = time.perf_counter()
-            payload, is_key = encoder.encode_buffers(slot.y_buf, slot.uv_buf, force_idr=need_idr)
-            t_e1 = time.perf_counter()
-            if payload and clip_recorder.active:
-                clip_recorder.submit_packet(payload, is_key)
-
-            with content_lock:
-                want_mirror_enc = content.mirror_enabled
-            if want_mirror_enc and spectator_mirror.is_open:
-                spectator_mirror.submit_nv12(slot.y_buf, slot.uv_buf, width, height)
-
-            tx_ms = 0.0
-            if payload:
-                flags = codec_flag | (FLAG_KEYFRAME if is_key else 0)
-                hdr = VideoFrameHeader(
-                    frame_id=slot.frame_id,
-                    echo_seq_id=slot.seq_id,
-                    flags=flags,
-                    echo_client_ts_ns=slot.echo_ts,
-                    pose_qw=slot.qw,
-                    pose_qx=slot.qx,
-                    pose_qy=slot.qy,
-                    pose_qz=slot.qz,
-                    payload_len=len(payload),
-                ).pack()
-                t_tx0 = time.perf_counter()
+        try:
+            while not stop_ev.is_set():
                 try:
-                    with video_tx_lock:
-                        v_sock.sendall(hdr + payload)
-                    tx_ms = (time.perf_counter() - t_tx0) * 1000.0
-                except OSError as exc:
-                    with client_lock:
-                        replaced = client_holder["sock"] is not v_sock
-                        if not replaced:
-                            client_holder["sock"] = None
-                    if not replaced:
-                        print(f"[video] client disconnected ({exc}); waiting for reconnect")
-                    try:
-                        v_sock.close()
-                    except OSError:
+                    slot = enc_q.get(timeout=0.1)
+                except queue.Empty:
+                    if not was_connected:
                         pass
+                    continue
 
-                if adaptive_bitrate and tx_ms > 0.0:
-                    with content_lock:
-                        quality_mode = content.mode
-                    with menu.lock:
-                        wanted = quality.tick(time.monotonic(), tx_ms, quality_mode, fps)
-                        encoder.maximum_bitrate_mbps = min(quality.maximum, quality.telemetry.max_mbps)
-                    if abs(wanted-cur_bps) >= .1:
-                        cur_bps = encoder.set_bitrate_mbps(wanted)
+                with client_lock:
+                    v_sock = client_holder["sock"]
+
+                if v_sock is None:
+                    if was_connected:
+                        was_connected = False
+                        idle_since = time.monotonic()
+                    free_q.put(slot)
+                    continue
+
+                if not was_connected:
+                    was_connected = True
+                    if (time.monotonic() - idle_since) >= 2.5:
+                        try:
+                            encoder.close()
+                        except Exception:
+                            pass
+                        encoder = NvencZeroLatencyEncoder(
+                            width=width,
+                            height=height,
+                            fps=fps,
+                            bitrate_mbps=desired_bps,
+                            codec=codec,
+                            preset=preset,
+                            gop_sec=1.0 if is_wifi else 2.0,
+                        )
+                        encoder.maximum_bitrate_mbps = desired_max
                         force_idr_ev.set()
-                        print(f"[quality] {cur_bps:.1f} Mbps: {quality.reason}")
 
-            stat_frames += 1
-            stat_bytes += len(payload)
-            stat_render_ms += slot.render_ms
-            stat_enc_ms += (t_e1 - t_e0) * 1000.0
-            stat_tx_ms += tx_ms
-            last_seq = slot.seq_id
-            free_q.put(slot)
+                encoder.maximum_bitrate_mbps = desired_max
+                if abs(encoder.bitrate_mbps - desired_bps) >= 0.1:
+                    encoder.set_bitrate_mbps(desired_bps)
 
-            dt_stat = t_e1 - stat_t0
-            if dt_stat >= 1.0:
-                with pose_lock:
-                    total_pose = pose.packets_received
-                pose_hz = (total_pose - last_pose_pkts) / dt_stat
-                last_pose_pkts = total_pose
-                fps_actual = stat_frames / dt_stat
-                mbps = (stat_bytes * 8.0) / (dt_stat * 1_000_000.0)
-                print(
-                    f"[stat] fps={fps_actual:5.1f} | render={stat_render_ms/stat_frames:4.2f}ms "
-                    f"| nvenc={stat_enc_ms/stat_frames:4.2f}ms | tx={stat_tx_ms/stat_frames:4.2f}ms "
-                    f"| stream={mbps:5.2f} Mbps (tgt {cur_bps:.0f}M) | pose={pose_hz:5.1f} Hz (seq={last_seq})"
-                )
-                stat_t0 = t_e1
-                stat_frames = 0
-                stat_bytes = 0
-                stat_render_ms = 0.0
-                stat_enc_ms = 0.0
-                stat_tx_ms = 0.0
+                need_idr = force_idr_ev.is_set()
+                if need_idr:
+                    force_idr_ev.clear()
+
+                t_e0 = time.perf_counter()
+                payload, is_key = encoder.encode_buffers(slot.y_buf, slot.uv_buf, force_idr=need_idr)
+                enc_ms = (time.perf_counter() - t_e0) * 1000.0
+                if payload and clip_recorder.active:
+                    clip_recorder.submit_packet(payload, is_key)
+                with content_lock:
+                    want_mirror_enc = content.mirror_enabled
+                if want_mirror_enc and spectator_mirror.is_open:
+                    spectator_mirror.submit_nv12(slot.y_buf, slot.uv_buf, width, height)
+
+                r_ms = slot.render_ms
+                f_id = slot.frame_id
+                s_id = slot.seq_id
+                e_ts = slot.echo_ts
+                qw_s, qx_s, qy_s, qz_s = slot.qw, slot.qx, slot.qy, slot.qz
+                free_q.put(slot)
+
+                tx_ms = 0.0
+                if payload:
+                    flags = codec_flag | (FLAG_KEYFRAME if is_key else 0)
+                    hdr = VideoFrameHeader(
+                        frame_id=f_id,
+                        echo_seq_id=s_id,
+                        flags=flags,
+                        echo_client_ts_ns=e_ts,
+                        pose_qw=qw_s,
+                        pose_qx=qx_s,
+                        pose_qy=qy_s,
+                        pose_qz=qz_s,
+                        payload_len=len(payload),
+                    ).pack()
+                    t_tx0 = time.perf_counter()
+                    try:
+                        with video_tx_lock:
+                            v_sock.sendall(hdr + payload)
+                        tx_ms = (time.perf_counter() - t_tx0) * 1000.0
+                    except OSError as exc:
+                        with client_lock:
+                            replaced = client_holder["sock"] is not v_sock
+                            if not replaced:
+                                client_holder["sock"] = None
+                        if not replaced:
+                            print(f"[video] client disconnected ({exc}); waiting for reconnect")
+                        try:
+                            v_sock.close()
+                        except OSError:
+                            pass
+
+                    if adaptive_bitrate and tx_ms > 0.0:
+                        with content_lock:
+                            quality_mode = content.mode
+                        with menu.lock:
+                            wanted = quality.tick(time.monotonic(), tx_ms, quality_mode, fps)
+                            wanted_max = min(quality.maximum, quality.telemetry.max_mbps)
+                        desired_max = float(wanted_max)
+                        desired_bps = float(min(wanted, wanted_max))
+                        if abs(wanted - cur_bps) >= 0.1:
+                            cur_bps = wanted
+                            force_idr_ev.set()
+                            print(f"[quality] {cur_bps:.1f} Mbps: {quality.reason}")
+
+                t_now = time.perf_counter()
+                stat_frames += 1
+                stat_bytes += len(payload)
+                stat_render_ms += r_ms
+                stat_enc_ms += enc_ms
+                stat_tx_ms += tx_ms
+                last_seq = s_id
+
+                dt_stat = t_now - stat_t0
+                if dt_stat >= 1.0:
+                    with pose_lock:
+                        total_pose = pose.packets_received
+                    pose_hz = (total_pose - last_pose_pkts) / dt_stat
+                    last_pose_pkts = total_pose
+                    fps_actual = stat_frames / dt_stat
+                    mbps = (stat_bytes * 8.0) / (dt_stat * 1_000_000.0)
+                    print(
+                        f"[stat] fps={fps_actual:5.1f} | render={stat_render_ms/stat_frames:4.2f}ms "
+                        f"| nvenc={stat_enc_ms/stat_frames:4.2f}ms | tx={stat_tx_ms/stat_frames:4.2f}ms "
+                        f"| stream={mbps:5.2f} Mbps (tgt {cur_bps:.0f}M) | pose={pose_hz:5.1f} Hz (seq={last_seq})"
+                    )
+                    stat_t0 = t_now
+                    stat_frames = 0
+                    stat_bytes = 0
+                    stat_render_ms = 0.0
+                    stat_enc_ms = 0.0
+                    stat_tx_ms = 0.0
+        finally:
+            if encoder is not None:
+                encoder.close()
 
     t_pose = threading.Thread(
         target=_pose_accept_loop,
@@ -1554,6 +1890,7 @@ def run_server(
             pose_srv, pose_lock, pose, pose_sock_holder, calib_lock, calib,
             content_lock, content, gaze, steamvr, opentrack, stop_ev,
             auth_key, rate_limiter, 10.0, menu,
+            hand_pinch_worker, phone_vio, vio_worker, voice_session, voice_worker,
         ),
         daemon=True,
     )
@@ -1563,6 +1900,12 @@ def run_server(
         daemon=True,
     )
     t_enc = threading.Thread(target=_encode_send_loop, daemon=True)
+    t_enc.start()
+    enc_ready_ev.wait(timeout=10.0)
+    if enc_init_err[0] is not None:
+        stop_ev.set()
+        raise enc_init_err[0]
+    print(f"[enc] {codec}_nvenc {width}x{height}@{fps}fps CBR {bitrate_mbps:.1f} Mbps preset={preset}")
     t_keys = threading.Thread(
         target=_keyboard_calib_loop,
         args=(calib_lock, calib, content_lock, content, opentrack, pose_sock_holder, stop_ev),
@@ -1575,7 +1918,6 @@ def run_server(
     )
     t_pose.start()
     t_video.start()
-    t_enc.start()
     t_keys.start()
     t_ctrl.start()
 
@@ -1589,7 +1931,15 @@ def run_server(
 
     def _get_audio_pose() -> tuple[float, float, float, float]:
         with pose_lock:
-            return (pose.qw, pose.qx, pose.qy, pose.qz)
+            q_aud = (pose.qw, pose.qx, pose.qy, pose.qz)
+        with content_lock:
+            want_cam_6 = content.cam_6dof
+            want_aruco_6 = content.track_6dof
+        if want_cam_6 and not want_aruco_6:
+            yb = phone_vio.get_pose_state().yaw_bias_deg
+            if abs(yb) > 1e-4:
+                q_aud = apply_yaw_bias_to_quat(q_aud, yb)
+        return q_aud
 
     def _send_audio_bytes(pkt_bytes: bytes) -> bool:
         with client_lock:
@@ -1657,9 +2007,11 @@ def run_server(
                 next_deadline = time.perf_counter() + frame_period
                 continue
 
-            try:
-                slot = free_q.get(timeout=0.05)
-            except queue.Empty:
+            if enc_q.full():
+                time.sleep(0.002)
+                now_tx = time.perf_counter()
+                if now_tx > next_deadline:
+                    next_deadline = now_tx + frame_period
                 continue
 
             with calib_lock:
@@ -1728,6 +2080,26 @@ def run_server(
                 requested_layout = content.media_layout
 
                 want_record = bool(getattr(content, "record_requested", False))
+                want_cam_backdrop = content.cam_backdrop
+                want_hand_pinch = content.hand_pinch
+                want_cam_6dof = content.cam_6dof
+                want_voice_mode = content.voice_mode
+                skin_c = content.skin_c
+                cam_fps = content.cam_fps
+                cam_fps_rx = content.cam_fps_received
+                menu_active = content.menu_active
+                integrity_blocked = content.input_integrity_blocked
+            if want_hand_pinch and hand_pinch_worker.available and not hand_pinch_worker.running:
+                hand_pinch_worker.start()
+            elif not want_hand_pinch and hand_pinch_worker.running:
+                hand_pinch_worker.stop()
+            if want_cam_6dof and not vio_worker.running:
+                vio_worker.start()
+            elif not want_cam_6dof and vio_worker.running:
+                vio_worker.stop()
+                phone_vio.recenter()
+            if want_voice_mode == "off" and voice_worker.running:
+                voice_worker.stop()
             if want_record and not was_recording:
                 out_clip = clip_recorder.start(codec=codec, width=width, height=height, fps=fps)
                 force_idr_ev.set()
@@ -1750,6 +2122,7 @@ def run_server(
             gaze.auto_hide_enabled = auto_hide_gaze
             gaze.theater_mode = theater_on
             renderer.theater_mode = theater_on
+            renderer.cam_backdrop = want_cam_backdrop
             renderer.gaze_active = 0.0
             if custom_skybox != prev_custom_skybox or env_name == "custom":
                 prev_custom_skybox = custom_skybox
@@ -1779,10 +2152,11 @@ def run_server(
             with pose_lock:
                 seq_id = pose.seq_id
                 echo_ts = pose.client_ts_ns
-                qw, qx, qy, qz = pose.qw, pose.qx, pose.qy, pose.qz
+                raw_qw, raw_qx, raw_qy, raw_qz = pose.qw, pose.qx, pose.qy, pose.qz
+            qw, qx, qy, qz = raw_qw, raw_qx, raw_qy, raw_qz
 
             webcam_svc.set_modes(track_6dof=want_6dof, peek_enabled=want_peek)
-            webcam_svc.update_imu_quat(qw, qx, qy, qz)
+            webcam_svc.update_imu_quat(raw_qw, raw_qx, raw_qy, raw_qz)
             if rec_6dof:
                 webcam_svc.recenter()
 
@@ -1794,11 +2168,31 @@ def run_server(
                 with content_lock:
                     content.pos_x, content.pos_y, content.pos_z = pos_xyz
                     content.has_6dof = True
+            elif want_cam_6dof:
+                cam_thermal_disable = (skin_c >= 40.0) or (cam_fps_rx and cam_fps == 0)
+                phone_vio.set_thermal_disable(cam_thermal_disable)
+                if rec_6dof:
+                    phone_vio.recenter()
+                if cam_thermal_disable:
+                    st_vio = phone_vio.tick_decay(time.monotonic())
+                else:
+                    st_vio = phone_vio.get_pose_state()
+                if abs(st_vio.yaw_bias_deg) > 1e-4:
+                    qw, qx, qy, qz = apply_yaw_bias_to_quat((qw, qx, qy, qz), st_vio.yaw_bias_deg)
+                pos_xyz = (st_vio.px, st_vio.py, st_vio.pz)
+                renderer.boundary_warn = st_vio.boundary_warn
+                with content_lock:
+                    content.pos_x, content.pos_y, content.pos_z = pos_xyz
+                    content.has_6dof = st_vio.tracking
+                    content.cam_6dof_tracking = st_vio.tracking
+                    content.cam_6dof_fallback = st_vio.fallback_reason
             else:
                 renderer.boundary_warn = 0.0
                 with content_lock:
                     content.pos_x = content.pos_y = content.pos_z = 0.0
                     content.has_6dof = False
+                    content.cam_6dof_tracking = False
+                    content.cam_6dof_fallback = ""
 
             if want_peek:
                 pk = webcam_svc.get_latest_peek_rgb()
@@ -1858,16 +2252,30 @@ def run_server(
                 apply_projection_layout(renderer, "desktop", desk_layout)
                 g_arc = max(renderer.screen_arc_deg, 132.0) if (renderer.ultrawide_desktop and renderer.cinema_stereo == 0) else renderer.screen_arc_deg
                 g_dist = min(renderer.screen_distance_m, 2.05) if (renderer.ultrawide_desktop and renderer.cinema_stereo == 0) else renderer.screen_distance_m
-                hit = gaze.update_gaze(
-                    (qw, qx, qy, qz),
-                    g_arc,
-                    g_dist,
-                    renderer.src_aspect,
-                    renderer.cinema_stereo,
-                    follow_cursor=gaze_follow and not kb_open,
-                )
-                renderer.gaze_uv = (hit.u, hit.v)
-                renderer.gaze_active = float(gaze.cursor_alpha) if (hit.hit and gaze_on and not kb_open) else 0.0
+                hand_pinch_handled = False
+                if want_hand_pinch and hand_pinch_worker.available:
+                    pinch_st = hand_pinch_worker.poll_state()
+                    hand_pinch_handled = apply_hand_pinch_to_gaze(
+                        pinch_st,
+                        gaze,
+                        renderer,
+                        gaze_on=gaze_on,
+                        gaze_follow=gaze_follow,
+                        kb_open=kb_open,
+                        menu_active=menu_active,
+                        input_integrity_blocked=integrity_blocked,
+                    )
+                if not hand_pinch_handled:
+                    hit = gaze.update_gaze(
+                        (qw, qx, qy, qz),
+                        g_arc,
+                        g_dist,
+                        renderer.src_aspect,
+                        renderer.cinema_stereo,
+                        follow_cursor=gaze_follow and not kb_open,
+                    )
+                    renderer.gaze_uv = (hit.u, hit.v)
+                    renderer.gaze_active = float(gaze.cursor_alpha) if (hit.hit and gaze_on and not kb_open) else 0.0
             elif cur_mode == "steamvr":
                 sv_frame = steamvr.read_latest_frame()
                 if sv_frame is None:
@@ -1953,6 +2361,9 @@ def run_server(
             else:
                 apply_projection_layout(renderer, "scene", "flat")
 
+            if cur_mode != "desktop" and want_hand_pinch and hand_pinch_worker.available:
+                hand_pinch_worker.poll_state()
+
             if sub_track is not None and sub_raster is not None and subs_on and cur_mode in ("media", "desktop"):
                 now_wall = time.perf_counter()
                 if cur_mode == "media" and media_player is not None:
@@ -1979,6 +2390,10 @@ def run_server(
                     last_sub_key = 0
                     renderer.clear_subtitle()
 
+            try:
+                slot = free_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
             t_r0 = time.perf_counter()
             renderer.render_nv12((qw, qx, qy, qz), t_r0 - t_start, slot.y_buf, slot.uv_buf, pos_xyz=pos_xyz)
             t_r1 = time.perf_counter()
@@ -2002,16 +2417,22 @@ def run_server(
             slot.frame_id = frame_id
             slot.seq_id = seq_id
             slot.echo_ts = echo_ts
-            slot.qw, slot.qx, slot.qy, slot.qz = qw, qx, qy, qz
+            slot.qw = raw_qw
+            slot.qx = raw_qx
+            slot.qy = raw_qy
+            slot.qz = raw_qz
             slot.render_ms = (t_r1 - t_r0) * 1000.0
-            ready_q.put(slot)
+            try:
+                enc_q.put(slot, timeout=0.05)
+            except queue.Full:
+                free_q.put(slot)
             frame_id += 1
     except KeyboardInterrupt:
         print("\n[host] shutting down...")
     finally:
         stop_ev.set()
         menu.close()
-        t_enc.join(timeout=1.0)
+        t_enc.join(timeout=2.0)
         if beacon is not None:
             beacon.stop()
         if capturer is not None:
@@ -2023,6 +2444,9 @@ def run_server(
         skybox_loader.close()
         spectator_mirror.stop()
         webcam_svc.stop()
+        voice_worker.stop()
+        hand_pinch_worker.stop()
+        vio_worker.stop()
         if sub_raster is not None:
             sub_raster.close()
         steamvr.close()
@@ -2038,7 +2462,6 @@ def run_server(
                     client_holder["sock"].close()
                 except OSError:
                     pass
-        encoder.close()
         renderer.close()
 
 

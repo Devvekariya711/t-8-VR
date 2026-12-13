@@ -8,6 +8,9 @@ data class GovernorDecision(
     val minPanelBrightness: Float,
     val stageChanged: Boolean,
     val breakMinutesDue: Int,
+    val cameraMaxFps: Int = 20,
+    val cameraThrottled: Boolean = false,
+    val disableCamera6Dof: Boolean = false,
 ) {
     val label: String
         get() = when (stage) {
@@ -45,6 +48,8 @@ class ThermalGovernor(
 
     private var upCandidateSinceMs = -1L
     private var downCandidateSinceMs = -1L
+    private var camThrottleLevel = 0
+    private var camDownCandidateSinceMs = -1L
     private var activeConnectedMs = 0L
     private var lastTickMs = -1L
     private var nextBreakMilestone = 1
@@ -53,6 +58,8 @@ class ThermalGovernor(
         currentStage = STAGE_COOL
         upCandidateSinceMs = -1L
         downCandidateSinceMs = -1L
+        camThrottleLevel = 0
+        camDownCandidateSinceMs = -1L
         activeConnectedMs = 0L
         lastTickMs = -1L
         nextBreakMilestone = 1
@@ -65,6 +72,8 @@ class ThermalGovernor(
         batTempC: Float,
         connected: Boolean,
         forcedStage: Int = -1,
+        skinTempC: Float = Float.NaN,
+        cameraActive: Boolean = false,
     ): GovernorDecision {
         if (lastTickMs >= 0L && connected) {
             val dt = (nowMs - lastTickMs).coerceIn(0L, 10_000L)
@@ -83,12 +92,14 @@ class ThermalGovernor(
             currentStage = STAGE_COOL
             upCandidateSinceMs = -1L
             downCandidateSinceMs = -1L
-            return buildDecision(prevStage, breakMinDue)
+            camThrottleLevel = 0
+            camDownCandidateSinceMs = -1L
+            return buildDecision(prevStage, breakMinDue, cameraActive = false)
         }
 
         if (forcedStage in STAGE_COOL..STAGE_SCALE_DOWN) {
             currentStage = forcedStage
-            return buildDecision(prevStage, breakMinDue)
+            return buildDecision(prevStage, breakMinDue, cameraActive = cameraActive)
         }
 
         val validHr = headroom >= 0f && !headroom.isNaN()
@@ -130,45 +141,90 @@ class ThermalGovernor(
             }
         }
 
-        return buildDecision(prevStage, breakMinDue)
+        val effSkinC = if (!skinTempC.isNaN() && skinTempC > 0f) skinTempC else batTempC + 2.3f
+        val desiredCamLevel = when {
+            effSkinC >= 40.0f || thermalStatus >= 1 || (validHr && headroom >= 0.92f) -> 2
+            effSkinC >= 38.5f || (validHr && headroom >= 0.84f) -> 1
+            else -> 0
+        }
+        if (desiredCamLevel > camThrottleLevel) {
+            camThrottleLevel = desiredCamLevel
+            camDownCandidateSinceMs = -1L
+        } else if (camThrottleLevel > 0) {
+            val camCoolEnough = effSkinC <= 37.5f && thermalStatus == 0 && (!validHr || headroom < 0.84f)
+            if (camCoolEnough) {
+                if (camDownCandidateSinceMs < 0L) camDownCandidateSinceMs = nowMs
+                if (nowMs - camDownCandidateSinceMs >= downDwellMs) {
+                    camThrottleLevel = 0
+                    camDownCandidateSinceMs = -1L
+                }
+            } else {
+                camDownCandidateSinceMs = -1L
+            }
+        } else {
+            camDownCandidateSinceMs = -1L
+        }
+
+        return buildDecision(prevStage, breakMinDue, cameraActive)
     }
 
-    private fun buildDecision(prevStage: Int, breakMinDue: Int): GovernorDecision = when (currentStage) {
-        STAGE_SOFT_DIM -> GovernorDecision(
-            stage = currentStage,
-            softDim = 0.72f,
-            force60Hz = false,
-            renderScale = 1.0f,
-            minPanelBrightness = 0.35f,
-            stageChanged = currentStage != prevStage,
-            breakMinutesDue = breakMinDue,
-        )
-        STAGE_REFRESH_60 -> GovernorDecision(
-            stage = currentStage,
-            softDim = 0.72f,
-            force60Hz = true,
-            renderScale = 1.0f,
-            minPanelBrightness = 0.35f,
-            stageChanged = currentStage != prevStage,
-            breakMinutesDue = breakMinDue,
-        )
-        STAGE_SCALE_DOWN -> GovernorDecision(
-            stage = currentStage,
-            softDim = 0.72f,
-            force60Hz = true,
-            renderScale = 0.80f,
-            minPanelBrightness = 0.35f,
-            stageChanged = currentStage != prevStage,
-            breakMinutesDue = breakMinDue,
-        )
-        else -> GovernorDecision(
-            stage = currentStage,
-            softDim = 1.0f,
-            force60Hz = false,
-            renderScale = 1.0f,
-            minPanelBrightness = 0.15f,
-            stageChanged = currentStage != prevStage,
-            breakMinutesDue = breakMinDue,
-        )
+    private fun buildDecision(prevStage: Int, breakMinDue: Int, cameraActive: Boolean): GovernorDecision {
+        val camMaxFps = when (camThrottleLevel) {
+            2 -> 0
+            1 -> 10
+            else -> 20
+        }
+        val disable6Dof = camThrottleLevel >= 2
+        val camThrottled = cameraActive && camMaxFps < 20
+        return when (currentStage) {
+            STAGE_SOFT_DIM -> GovernorDecision(
+                stage = currentStage,
+                softDim = 0.72f,
+                force60Hz = false,
+                renderScale = 1.0f,
+                minPanelBrightness = 0.35f,
+                stageChanged = currentStage != prevStage,
+                breakMinutesDue = breakMinDue,
+                cameraMaxFps = camMaxFps,
+                cameraThrottled = camThrottled,
+                disableCamera6Dof = disable6Dof,
+            )
+            STAGE_REFRESH_60 -> GovernorDecision(
+                stage = currentStage,
+                softDim = 0.72f,
+                force60Hz = true,
+                renderScale = 1.0f,
+                minPanelBrightness = 0.35f,
+                stageChanged = currentStage != prevStage,
+                breakMinutesDue = breakMinDue,
+                cameraMaxFps = camMaxFps,
+                cameraThrottled = camThrottled,
+                disableCamera6Dof = disable6Dof,
+            )
+            STAGE_SCALE_DOWN -> GovernorDecision(
+                stage = currentStage,
+                softDim = 0.72f,
+                force60Hz = true,
+                renderScale = 0.80f,
+                minPanelBrightness = 0.35f,
+                stageChanged = currentStage != prevStage,
+                breakMinutesDue = breakMinDue,
+                cameraMaxFps = camMaxFps,
+                cameraThrottled = camThrottled,
+                disableCamera6Dof = disable6Dof,
+            )
+            else -> GovernorDecision(
+                stage = currentStage,
+                softDim = 1.0f,
+                force60Hz = false,
+                renderScale = 1.0f,
+                minPanelBrightness = 0.15f,
+                stageChanged = currentStage != prevStage,
+                breakMinutesDue = breakMinDue,
+                cameraMaxFps = camMaxFps,
+                cameraThrottled = camThrottled,
+                disableCamera6Dof = disable6Dof,
+            )
+        }
     }
 }

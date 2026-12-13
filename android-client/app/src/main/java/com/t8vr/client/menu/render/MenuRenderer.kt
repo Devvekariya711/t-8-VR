@@ -696,6 +696,10 @@ class MenuRenderer(
     private fun handleInternalOrForwardEvent(ev: MenuEvent, nowMs: Long) {
         when (ev) {
             is MenuEvent.OpenScreen -> openMenu(ev.screen, nowMs)
+            is MenuEvent.OpenSettingsTab -> {
+                store.switchTab(ev.tab)
+                openMenu(ScreenId.SETTINGS, nowMs)
+            }
             is MenuEvent.SelectSettingsTab -> switchTab(ev.tab)
             is MenuEvent.Back -> onGamepadBack()
             is MenuEvent.Close -> closeMenu(nowMs)

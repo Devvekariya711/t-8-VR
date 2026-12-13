@@ -1,11 +1,13 @@
 package com.t8vr.client
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -191,6 +193,24 @@ class MainActivity : Activity() {
     private var prevLTrigDown = false
     private var prevRTrigDown = false
 
+    private lateinit var micUplink: MicUplink
+    private lateinit var cameraPipeline: PhoneCameraPipeline
+    private var voiceMode = "off"
+    private var phonePeek = false
+    private var camMix = 0f
+    private var camBackdrop = false
+    private var handPinch = false
+    private var cam6dof = false
+    private var lastHandledVoiceSeq = 0
+    private var camFps = 0
+    private var camMaxFps = 20
+    private var skinTempC = Float.NaN
+    private var lastDimRoom = false
+    private var lastCameraThrottled = false
+    private var lastDisableCamera6Dof = false
+    private var pendingVoiceMode: String? = null
+    private var pendingCameraFeature: String? = null
+
     @Volatile private var isResumed = false
     private var hudTickCount = 0
 
@@ -359,6 +379,18 @@ class MainActivity : Activity() {
         }
         renderer.onKeyboardOutcome = { outcome -> dispatchKeyboardOutcome(outcome) }
         renderer.onSpatialAction = { act -> uiHandler.post { dispatchSpatialAction(act) } }
+        renderer.onCameraSurfaceReady = { uiHandler.post { updateCameraPassthroughAndPipeline() } }
+        currentDisplay()?.let { renderer.cameraDisplayRotation = it.rotation }
+        micUplink = MicUplink(netClient) { err ->
+            uiHandler.post { handleMicError(err) }
+        }
+        cameraPipeline = PhoneCameraPipeline(
+            this,
+            netClient,
+            renderer,
+            onDimRoomChanged = { dim -> uiHandler.post { handleDimRoomChanged(dim) } },
+            onError = { err -> uiHandler.post { handleCameraError(err) } },
+        )
         loadSavedCalibration()
         applyIntentOverrides()
         imuTracker.reclineEnabled = reclineMode
@@ -860,6 +892,9 @@ class MainActivity : Activity() {
             .put("dropped", dec?.droppedFrames ?: 0L)
             .put("clockRttMs", netClient.syncRttMs.toDouble())
             .put("clockOffsetNs", netClient.clockOffsetNs)
+            .put("skinC", ((if (!skinTempC.isNaN() && skinTempC > 0f) skinTempC else lastBatTempC + 2.3f).coerceIn(0f, 85f)).toDouble())
+            .put("camFps", camFps.coerceIn(0, 30))
+            .put("dimRoom", if (lastDimRoom) 1 else 0)
         netClient.sendMenu(MenuWire.TELEMETRY, packet)
     }
 
@@ -886,6 +921,7 @@ class MainActivity : Activity() {
                 }
                 if (value.has("immersion")) {
                     pcImmersion = value.optDouble("immersion", pcImmersion.toDouble()).toFloat().coerceIn(0f, 1f)
+                    updateCameraPassthroughAndPipeline()
                 }
                 if (value.has("ambientLight")) {
                     ambientLighting = value.optBoolean("ambientLight", ambientLighting)
@@ -923,6 +959,38 @@ class MainActivity : Activity() {
                     menuRenderer.clearToast("uipi")
                 }
                 lastIntegrityWarning = warning
+                if (value.has("voiceMode")) {
+                    val remoteVm = value.optString("voiceMode", voiceMode)
+                    if (remoteVm == "off") {
+                        voiceMode = "off"
+                        if (::micUplink.isInitialized) {
+                            micUplink.setMode("off")
+                            micUplink.stop()
+                        }
+                    } else if (hasRecordAudioPermission() && remoteVm != voiceMode && (remoteVm == "ptt" || remoteVm == "vad")) {
+                        voiceMode = remoteVm
+                        if (::micUplink.isInitialized) {
+                            micUplink.setMode(remoteVm)
+                            if (isResumed) micUplink.start()
+                        }
+                    }
+                }
+                if (value.has("camMix")) {
+                    val nextMix = value.optDouble("camMix", camMix.toDouble()).toFloat().coerceIn(0f, 1f)
+                    if (abs(nextMix - camMix) > 1e-4f) {
+                        camMix = nextMix
+                        updateCameraPassthroughAndPipeline()
+                    }
+                }
+                val vSeq = value.optInt("voiceSeq", 0)
+                if (vSeq > lastHandledVoiceSeq) {
+                    lastHandledVoiceSeq = vSeq
+                    handleVoiceUiAction(
+                        value.optString("voiceUiAction", ""),
+                        value.optString("voiceSearchQuery", ""),
+                        value.optString("lastVoiceText", ""),
+                    )
+                }
                 syncSpatialUiSnapshot()
             }
             MenuWire.RESULT -> {
@@ -1616,6 +1684,7 @@ class MainActivity : Activity() {
             netClient.setTargetHost(Protocol.DEFAULT_HOST)
             showCalibToast("USB Mode")
         }
+        updateCameraPassthroughAndPipeline()
         refreshCalibText()
         syncSetupSheet()
         syncSpatialUiSnapshot()
@@ -1814,6 +1883,22 @@ class MainActivity : Activity() {
                     lensPreset = lensPresetId,
                     lutEnabled = lutEnabled,
                     clockRttMs = netClient.syncRttMs,
+                    voiceMode = voiceMode,
+                    voiceBackend = pcState.optString("voiceBackend", "unavailable"),
+                    lastVoiceText = pcState.optString("lastVoiceText", ""),
+                    voiceSeq = pcState.optInt("voiceSeq", 0),
+                    voiceUiAction = pcState.optString("voiceUiAction", ""),
+                    voiceSearchQuery = pcState.optString("voiceSearchQuery", ""),
+                    peek = phonePeek,
+                    camMix = camMix,
+                    camBackdrop = camBackdrop,
+                    handPinch = handPinch,
+                    cam6dof = cam6dof,
+                    cam6dofTracking = pcState.optBoolean("cam6dofTracking", false),
+                    cam6dofFallback = pcState.optString("cam6dofFallback", ""),
+                    camFps = camFps,
+                    skinTempC = if (!skinTempC.isNaN() && skinTempC > 0f) skinTempC else (lastBatTempC + 2.3f),
+                    dimRoom = lastDimRoom,
                 ),
                 nowMs,
             )
@@ -2093,6 +2178,7 @@ class MainActivity : Activity() {
                     pcState.put("theater", theaterMode)
                     pcState.put("immersion", pcImmersion.toDouble())
                     sendHostCommand("environment", env)
+                    updateCameraPassthroughAndPipeline()
                     saveCalibration()
                     syncSpatialUiSnapshot()
                 }
@@ -2110,6 +2196,7 @@ class MainActivity : Activity() {
                 pcState.put("immersion", v.toDouble())
                 pcState.put("theater", theaterMode)
                 sendHostCommand("immersion", v.toDouble())
+                updateCameraPassthroughAndPipeline()
                 saveCalibration()
                 syncSpatialUiSnapshot()
             }
@@ -2259,6 +2346,50 @@ class MainActivity : Activity() {
                     sendHostCommand("clipboard_pull")
                 }
             }
+            is MenuEvent.SetVoiceMode -> applyVoiceMode(ev.mode)
+            MenuEvent.ToggleQuickVoice -> applyVoiceMode(if (voiceMode == "off") "ptt" else "off")
+            is MenuEvent.SetPeek -> {
+                if (!ev.enabled && camMix > 0f) {
+                    camMix = 0f
+                    if (netClient.menuReady) sendHostCommand("cam_mix", 0.0)
+                }
+                applyCameraToggles(peek = ev.enabled, requestedFeature = if (ev.enabled) "peek" else null)
+            }
+            is MenuEvent.SetCamMix -> {
+                val prevCamFps = camFps
+                camMix = ev.value.coerceIn(0f, 1f)
+                if (camMix > 0.01f && !phonePeek && camBackdrop) {
+                    camBackdrop = false
+                    if (netClient.menuReady) sendHostCommand("cam_backdrop", false)
+                }
+                if (camMix > 0.01f && !hasCameraPermission()) {
+                    pendingCameraFeature = "cam_mix"
+                    requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_PERM_CAMERA)
+                }
+                sendHostCommand("cam_mix", camMix.toDouble())
+                updateCameraPassthroughAndPipeline()
+                if (camFps != prevCamFps) {
+                    sendHostTelemetry()
+                }
+                syncSpatialUiSnapshot()
+            }
+            is MenuEvent.SetCamBackdrop -> {
+                if (ev.enabled && !phonePeek && camMix > 0f) {
+                    camMix = 0f
+                    if (netClient.menuReady) sendHostCommand("cam_mix", 0.0)
+                }
+                applyCameraToggles(backdrop = ev.enabled, requestedFeature = if (ev.enabled) "backdrop" else null)
+            }
+            is MenuEvent.SetHandPinch -> applyCameraToggles(pinch = ev.enabled, requestedFeature = if (ev.enabled) "hand_pinch" else null)
+            is MenuEvent.SetCam6Dof -> applyCameraToggles(sixDof = ev.enabled, requestedFeature = if (ev.enabled) "cam_6dof" else null)
+            MenuEvent.Recenter6Dof -> {
+                imuTracker.recenterYaw()
+                netClient.sendInputAction(Protocol.INPUT_ACTION_RECENTER)
+                sendHostCommand("recenter")
+                if (::menuRenderer.isInitialized) {
+                    menuRenderer.showToast("6DoF Recentered", "compass", ToastSeverity.INFO, key = "recenter")
+                }
+            }
             MenuEvent.DismissToast -> if (::menuRenderer.isInitialized) menuRenderer.toasts.dismissCritical()
             else -> Unit
         }
@@ -2309,6 +2440,7 @@ class MainActivity : Activity() {
                     pcImmersion = 0.0f
                 }
                 saveCalibration()
+                updateCameraPassthroughAndPipeline()
                 syncSpatialUiSnapshot()
                 netClient.sendInputAction(Protocol.INPUT_ACTION_THEATER_MODE, flags = if (theaterMode) 1 else 2)
                 renderer.spatialOverlay.showBanner(if (theaterMode) "Theater Black Void ON" else "Dim Room Grid", tone = 1)
@@ -2532,8 +2664,33 @@ class MainActivity : Activity() {
             }
             is VrKeyboardOverlay.KeyOutcome.SearchSubmit -> Unit
             VrKeyboardOverlay.KeyOutcome.Dictate -> {
-                netClient.sendInputAction(Protocol.INPUT_ACTION_DICTATE)
-                uiHandler.post { showCalibToast("Windows Dictation (Win+H)") }
+                if (voiceMode == "off") {
+                    netClient.sendInputAction(Protocol.INPUT_ACTION_DICTATE)
+                    uiHandler.post { showCalibToast("Windows Dictation (Win+H)") }
+                } else {
+                    uiHandler.post {
+                        if (!hasRecordAudioPermission()) {
+                            pendingVoiceMode = voiceMode
+                            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERM_RECORD_AUDIO)
+                        } else if (::micUplink.isInitialized) {
+                            if (!micUplink.isRunning) micUplink.start()
+                            if (voiceMode == "ptt") {
+                                val nextPtt = !micUplink.pttActive
+                                micUplink.setPttActive(nextPtt)
+                                if (::menuRenderer.isInitialized) {
+                                    menuRenderer.showToast(
+                                        if (nextPtt) "Listening (PTT)..." else "Processing voice...",
+                                        "volume-2",
+                                        ToastSeverity.INFO,
+                                        key = "voice_ptt",
+                                    )
+                                }
+                            } else if (::menuRenderer.isInitialized) {
+                                menuRenderer.showToast("Voice VAD Active", "volume-2", ToastSeverity.INFO, key = "voice_ptt")
+                            }
+                        }
+                    }
+                }
             }
             VrKeyboardOverlay.KeyOutcome.OpenMenu -> {
                 uiHandler.post { setSpatialMenuVisible(true) }
@@ -2573,7 +2730,10 @@ class MainActivity : Activity() {
         lp.screenBrightness = dimLevelValue(dimIdx)
         window.attributes = lp
         applyEffectiveRefreshRate()
-        currentDisplay()?.let { imuTrackerOrNull()?.displayRotation = it.rotation }
+        currentDisplay()?.let { disp ->
+            imuTrackerOrNull()?.displayRotation = disp.rotation
+            if (::renderer.isInitialized) renderer.cameraDisplayRotation = disp.rotation
+        }
     }
 
     private fun casLabel(strength: Float): String = when {
@@ -2640,6 +2800,8 @@ class MainActivity : Activity() {
             }
         }
 
+        val peekOrMixActive = phonePeek || camMix > 0.01f
+        val anyCam = peekOrMixActive || camBackdrop || handPinch || cam6dof
         val dec = thermalGovernor.evaluate(
             nowMs = nowMs,
             headroom = cachedHeadroom,
@@ -2647,7 +2809,34 @@ class MainActivity : Activity() {
             batTempC = batTempC,
             connected = poseConnected && videoConnected,
             forcedStage = forcedGovStage,
+            skinTempC = skinTempC,
+            cameraActive = anyCam,
         )
+        if (dec.cameraMaxFps != camMaxFps) {
+            camMaxFps = dec.cameraMaxFps
+            updateCameraPassthroughAndPipeline()
+            sendHostTelemetry()
+        } else if (anyCam) {
+            camFps = if ((handPinch || cam6dof) && wifiMode) min(camMaxFps, 15) else camMaxFps
+        } else {
+            camFps = 0
+        }
+        if (::menuRenderer.isInitialized) {
+            if (dec.cameraMaxFps == 20) {
+                menuRenderer.clearToast("cam_therm")
+            } else if ((dec.cameraThrottled && !lastCameraThrottled) ||
+                (anyCam && dec.disableCamera6Dof && !lastDisableCamera6Dof)
+            ) {
+                val msg = if (dec.disableCamera6Dof) {
+                    "Phone hot — camera paused / 3DoF"
+                } else {
+                    "Phone warm — camera capped 10fps"
+                }
+                menuRenderer.showToast(msg, "flame", ToastSeverity.WARN, key = "cam_therm")
+            }
+        }
+        lastCameraThrottled = dec.cameraThrottled
+        lastDisableCamera6Dof = dec.disableCamera6Dof
 
         if (dec.stageChanged || abs(renderer.softDim - dec.softDim) > 0.02f || abs(dec.renderScale - appliedScale) >= 0.02f) {
             govStage = dec.stage
@@ -2748,7 +2937,10 @@ class MainActivity : Activity() {
             override fun onDisplayAdded(displayId: Int) = Unit
             override fun onDisplayRemoved(displayId: Int) = Unit
             override fun onDisplayChanged(displayId: Int) {
-                currentDisplay()?.let { imuTracker.displayRotation = it.rotation }
+                currentDisplay()?.let { disp ->
+                    imuTracker.displayRotation = disp.rotation
+                    if (::renderer.isInitialized) renderer.cameraDisplayRotation = disp.rotation
+                }
             }
         }
         displayListener = listener
@@ -2930,8 +3122,21 @@ class MainActivity : Activity() {
                 }
                 KeyEvent.KEYCODE_BUTTON_R1 -> {
                     if (event.repeatCount == 0) {
-                        netClient.sendInputAction(Protocol.INPUT_ACTION_DICTATE)
-                        showCalibToast("Windows Dictation (Win+H)")
+                        if (voiceMode == "off") {
+                            netClient.sendInputAction(Protocol.INPUT_ACTION_DICTATE)
+                            showCalibToast("Windows Dictation (Win+H)")
+                        } else if (!hasRecordAudioPermission()) {
+                            pendingVoiceMode = voiceMode
+                            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERM_RECORD_AUDIO)
+                        } else if (::micUplink.isInitialized) {
+                            if (!micUplink.isRunning) micUplink.start()
+                            if (voiceMode == "ptt") {
+                                micUplink.setPttActive(true)
+                                if (::menuRenderer.isInitialized) {
+                                    menuRenderer.showToast("Listening (PTT)...", "volume-2", ToastSeverity.INFO, key = "voice_ptt")
+                                }
+                            }
+                        }
                     }
                     return true
                 }
@@ -2976,6 +3181,12 @@ class MainActivity : Activity() {
             }
         } else if (event.action == KeyEvent.ACTION_UP) {
             when (code) {
+                KeyEvent.KEYCODE_BUTTON_R1 -> {
+                    if (voiceMode != "off" && ::micUplink.isInitialized) {
+                        micUplink.setPttActive(false)
+                    }
+                    return true
+                }
                 KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.KEYCODE_MENU -> {
                     netClient.sendInputAction(Protocol.INPUT_ACTION_BUTTON_STATE, flags = 0)
@@ -2990,7 +3201,10 @@ class MainActivity : Activity() {
         super.onResume()
         if (coolIdle) return
         isResumed = true
-        currentDisplay()?.let { imuTracker.displayRotation = it.rotation }
+        currentDisplay()?.let { disp ->
+            imuTracker.displayRotation = disp.rotation
+            if (::renderer.isInitialized) renderer.cameraDisplayRotation = disp.rotation
+        }
         glView.onResume()
         imuTracker.start()
         decoder?.let {
@@ -2998,6 +3212,11 @@ class MainActivity : Activity() {
             netClient.start()
         }
         phoneAudioSink?.start()
+        if (::micUplink.isInitialized && voiceMode != "off" && hasRecordAudioPermission()) {
+            micUplink.setMode(voiceMode)
+            micUplink.start()
+        }
+        updateCameraPassthroughAndPipeline()
         uiHandler.post(telemetryTicker)
     }
 
@@ -3008,6 +3227,9 @@ class MainActivity : Activity() {
         }
         isResumed = false
         uiHandler.removeCallbacks(telemetryTicker)
+        if (::micUplink.isInitialized) micUplink.stop()
+        if (::cameraPipeline.isInitialized) cameraPipeline.stop()
+        if (::renderer.isInitialized) renderer.setCameraPassthroughState(0f, 0)
         netClient.stop()
         phoneAudioSink?.flush()
         imuTracker.stop()
@@ -3019,6 +3241,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         assetDecodeWorker.shutdownNow()
         if (!coolIdle) {
+            if (::micUplink.isInitialized) micUplink.stop()
+            if (::cameraPipeline.isInitialized) cameraPipeline.stop()
             val dm = getSystemService(DISPLAY_SERVICE) as DisplayManager
             displayListener?.let { dm.unregisterDisplayListener(it) }
             decoder?.stop()
@@ -3032,5 +3256,301 @@ class MainActivity : Activity() {
             }
         }
         super.onDestroy()
+    }
+
+    private fun hasRecordAudioPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasCameraPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun applyVoiceMode(requestedMode: String) {
+        val target = when (requestedMode.lowercase(Locale.US)) {
+            MicUplink.MODE_PTT -> MicUplink.MODE_PTT
+            MicUplink.MODE_VAD -> MicUplink.MODE_VAD
+            else -> MicUplink.MODE_OFF
+        }
+        if (target != MicUplink.MODE_OFF && !hasRecordAudioPermission()) {
+            pendingVoiceMode = target
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_PERM_RECORD_AUDIO)
+            syncSpatialUiSnapshot()
+            return
+        }
+        voiceMode = target
+        if (::micUplink.isInitialized) {
+            micUplink.setMode(target)
+            if (target == MicUplink.MODE_OFF) {
+                micUplink.stop()
+            } else if (isResumed) {
+                micUplink.start()
+            }
+        }
+        if (netClient.menuReady) {
+            sendHostCommand("voice_mode", target)
+        }
+        syncSpatialUiSnapshot()
+    }
+
+    private fun applyCameraToggles(
+        peek: Boolean = phonePeek,
+        backdrop: Boolean = camBackdrop,
+        pinch: Boolean = handPinch,
+        sixDof: Boolean = cam6dof,
+        requestedFeature: String? = null,
+    ) {
+        val anyRequested = peek || backdrop || pinch || sixDof
+        if (anyRequested && !hasCameraPermission()) {
+            pendingCameraFeature = requestedFeature
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_PERM_CAMERA)
+            syncSpatialUiSnapshot()
+            return
+        }
+        val prevPeek = phonePeek
+        val prevBackdrop = camBackdrop
+        val prevPinch = handPinch
+        val prev6dof = cam6dof
+        val prevCamFps = camFps
+        phonePeek = peek
+        camBackdrop = backdrop
+        handPinch = pinch
+        cam6dof = sixDof
+        if (netClient.menuReady) {
+            if (phonePeek != prevPeek) sendHostCommand("peek", phonePeek)
+            if (camBackdrop != prevBackdrop) sendHostCommand("cam_backdrop", camBackdrop)
+            if (handPinch != prevPinch) sendHostCommand("hand_pinch", handPinch)
+            if (cam6dof != prev6dof) sendHostCommand("cam_6dof", cam6dof)
+        }
+        updateCameraPassthroughAndPipeline()
+        if (cam6dof != prev6dof || camFps != prevCamFps) {
+            sendHostTelemetry()
+        }
+        syncSpatialUiSnapshot()
+    }
+
+    private fun updateCameraPassthroughAndPipeline() {
+        val (blend, mode) = resolvePassthroughBlend(phonePeek, camMix, camBackdrop, pcImmersion)
+        if (::renderer.isInitialized) {
+            renderer.setCameraPassthroughState(blend, mode)
+        }
+        val peekOrMixActive = phonePeek || camMix > 0.01f
+        val anyCam = peekOrMixActive || camBackdrop || handPinch || cam6dof
+        if (::cameraPipeline.isInitialized) {
+            val cfg = CameraPipelineConfig(
+                peekActive = peekOrMixActive,
+                camBackdropWithImmersion = camBackdrop,
+                handPinchEnabled = handPinch,
+                cam6dofEnabled = cam6dof,
+                maxFps = camMaxFps,
+                wifiMode = wifiMode,
+            )
+            if (anyCam && isResumed && hasCameraPermission()) {
+                cameraPipeline.start(cfg)
+            } else {
+                cameraPipeline.updateConfig(cfg)
+                if (!anyCam || !isResumed) {
+                    cameraPipeline.stop()
+                }
+            }
+        }
+        camFps = if (!anyCam) {
+            0
+        } else if ((handPinch || cam6dof) && wifiMode) {
+            min(camMaxFps, 15)
+        } else {
+            camMaxFps
+        }
+    }
+
+    private fun handleDimRoomChanged(dim: Boolean) {
+        lastDimRoom = dim
+        if (::menuRenderer.isInitialized) {
+            if (dim) {
+                menuRenderer.showToast(
+                    "Dim room — passthrough/tracking limited",
+                    "eye",
+                    ToastSeverity.WARN,
+                    key = "dim_room",
+                )
+            } else {
+                menuRenderer.clearToast("dim_room")
+            }
+        }
+        syncSpatialUiSnapshot()
+    }
+
+    private fun handleMicError(err: String) {
+        voiceMode = MicUplink.MODE_OFF
+        if (::micUplink.isInitialized) {
+            micUplink.setMode(MicUplink.MODE_OFF)
+            micUplink.stop()
+        }
+        if (netClient.menuReady) {
+            sendHostCommand("voice_mode", MicUplink.MODE_OFF)
+        }
+        if (::menuRenderer.isInitialized) {
+            val msg = if (err.contains("permission", ignoreCase = true)) "Mic permission required" else err.take(36)
+            menuRenderer.showToast(msg, "volume-2", ToastSeverity.WARN, key = "perm_mic")
+        }
+        syncSpatialUiSnapshot()
+    }
+
+    private fun handleCameraError(err: String) {
+        val hadPeek = phonePeek
+        val hadMix = camMix > 0f
+        val hadBackdrop = camBackdrop
+        val hadPinch = handPinch
+        val had6dof = cam6dof
+        phonePeek = false
+        camMix = 0f
+        camBackdrop = false
+        handPinch = false
+        cam6dof = false
+        updateCameraPassthroughAndPipeline()
+        if (netClient.menuReady) {
+            if (hadPeek) sendHostCommand("peek", false)
+            if (hadMix) sendHostCommand("cam_mix", 0.0)
+            if (hadBackdrop) sendHostCommand("cam_backdrop", false)
+            if (hadPinch) sendHostCommand("hand_pinch", false)
+            if (had6dof) sendHostCommand("cam_6dof", false)
+        }
+        if (::menuRenderer.isInitialized) {
+            val msg = if (err.contains("permission", ignoreCase = true)) "Camera permission required" else err.take(36)
+            menuRenderer.showToast(msg, "eye", ToastSeverity.WARN, key = "perm_cam")
+        }
+        syncSpatialUiSnapshot()
+    }
+
+    private fun handleVoiceUiAction(action: String, query: String, text: String) {
+        when (action) {
+            "open_media" -> {
+                if (::menuRenderer.isInitialized) {
+                    menuRenderer.openMenu(ScreenId.HOME_MEDIA, SystemClock.uptimeMillis())
+                }
+            }
+            "open_apps" -> {
+                if (::menuRenderer.isInitialized) {
+                    menuRenderer.openMenu(ScreenId.HOME_APPS, SystemClock.uptimeMillis())
+                }
+            }
+            "open_windows" -> {
+                if (::menuRenderer.isInitialized) {
+                    menuRenderer.openMenu(ScreenId.WINDOWS_MANAGER, SystemClock.uptimeMillis())
+                }
+            }
+            "recenter" -> {
+                imuTracker.recenterYaw()
+                if (::menuRenderer.isInitialized) {
+                    menuRenderer.showToast(
+                        if (reclineMode) "Recline View Centered" else "View Centered",
+                        "compass",
+                        ToastSeverity.INFO,
+                        key = "recenter",
+                    )
+                }
+            }
+            "peek_on" -> applyCameraToggles(peek = true, requestedFeature = "peek")
+            "peek_off" -> {
+                if (camMix > 0f) {
+                    camMix = 0f
+                    if (netClient.menuReady) sendHostCommand("cam_mix", 0.0)
+                }
+                applyCameraToggles(peek = false)
+            }
+            "search" -> {
+                val cleanQuery = query.trim().take(120)
+                if (cleanQuery.isNotEmpty()) {
+                    val kind = if (activePcCatalog == "media" || pcState.optString("mode") == "media") "media" else "apps"
+                    pcCatalogQueries[kind] = cleanQuery
+                    if (::menuRenderer.isInitialized) {
+                        val targetScreen = if (kind == "media") ScreenId.HOME_MEDIA else ScreenId.HOME_APPS
+                        val alreadyOnTarget = menuRenderer.isMenuOpen && menuRenderer.store.screen == targetScreen
+                        menuRenderer.openMenu(targetScreen, SystemClock.uptimeMillis())
+                        if (alreadyOnTarget) {
+                            requestHostCatalog(kind, offset = 0, query = cleanQuery)
+                        }
+                    } else {
+                        requestHostCatalog(kind, offset = 0, query = cleanQuery)
+                    }
+                }
+            }
+            else -> {
+                if (text.isNotEmpty() && ::menuRenderer.isInitialized) {
+                    menuRenderer.showToast("Voice: ${text.take(28)}", "volume-2", ToastSeverity.INFO, key = "voice")
+                }
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        when (requestCode) {
+            REQ_PERM_RECORD_AUDIO -> {
+                val target = pendingVoiceMode
+                pendingVoiceMode = null
+                if (granted && target != null && target != MicUplink.MODE_OFF) {
+                    applyVoiceMode(target)
+                } else {
+                    voiceMode = MicUplink.MODE_OFF
+                    if (::micUplink.isInitialized) {
+                        micUplink.setMode(MicUplink.MODE_OFF)
+                        micUplink.stop()
+                    }
+                    if (netClient.menuReady) sendHostCommand("voice_mode", MicUplink.MODE_OFF)
+                    if (::menuRenderer.isInitialized) {
+                        menuRenderer.showToast("Mic permission required", "volume-2", ToastSeverity.WARN, key = "perm_mic")
+                    }
+                    syncSpatialUiSnapshot()
+                }
+            }
+            REQ_PERM_CAMERA -> {
+                val feat = pendingCameraFeature
+                pendingCameraFeature = null
+                if (granted) {
+                    when (feat) {
+                        "peek" -> applyCameraToggles(peek = true)
+                        "cam_mix" -> {
+                            updateCameraPassthroughAndPipeline()
+                            syncSpatialUiSnapshot()
+                        }
+                        "backdrop" -> applyCameraToggles(backdrop = true)
+                        "hand_pinch" -> applyCameraToggles(pinch = true)
+                        "cam_6dof" -> applyCameraToggles(sixDof = true)
+                    }
+                } else {
+                    when (feat) {
+                        "peek" -> phonePeek = false
+                        "cam_mix" -> {
+                            camMix = 0f
+                            if (netClient.menuReady) sendHostCommand("cam_mix", 0.0)
+                        }
+                        "backdrop" -> camBackdrop = false
+                        "hand_pinch" -> handPinch = false
+                        "cam_6dof" -> cam6dof = false
+                        else -> {
+                            phonePeek = false
+                            camMix = 0f
+                            camBackdrop = false
+                            handPinch = false
+                            cam6dof = false
+                        }
+                    }
+                    updateCameraPassthroughAndPipeline()
+                    if (::menuRenderer.isInitialized) {
+                        menuRenderer.showToast("Camera permission required", "eye", ToastSeverity.WARN, key = "perm_cam")
+                    }
+                    syncSpatialUiSnapshot()
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val REQ_PERM_RECORD_AUDIO = 1001
+        private const val REQ_PERM_CAMERA = 1002
     }
 }

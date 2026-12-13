@@ -3,7 +3,7 @@
 > Ground rules for every phase:
 > 1. Do not silently degrade the **`60 Hz / 60 fps` Cool USB default** (`221 MHz` phone GPU, `3840×1776` 2K-per-eye, **`30.0 Mbps` HEVC USB / `16.0 Mbps` Wi-Fi**).
 > 2. Measure changes empirically (include **PC RTX 4060 temp/wattage** alongside phone `BAT/SKIN/AP` + `Draw ms`) against explicit pass/fail gates below.
-> 3. Keep core `60 Hz` clarity, Spatial Glass UI, cinema, and multi-window ergonomics rock-solid **before** enabling camera passthrough, hand pinch, or camera `6DoF` (deferred to **Phase 13 / Chapter 3**).
+> 3. Keep core `60 Hz` clarity, Spatial Glass UI, cinema, and multi-window ergonomics rock-solid **before** enabling camera passthrough, hand pinch, or camera `6DoF` (**Phase 13 / Chapter 3**, zero idle overhead when off).
 
 ---
 
@@ -32,17 +32,17 @@ Comparing the full `DiveOS` build spec (`F1–F16`) and `JioDive vs Apple Vision
 | **`F2` Control Center & Settings** | **Done (`P0Screens.kt`, `MenuRenderer.kt`, `PhoneSetupSheet`)** — Brightness, Immersion (`F8`), `Ambient Lighting`, `Skybox`, `Apps`, `Library`, `Windows` | Expand Controls (**Phase 12**) |
 | **`F3` Multi-Window Multitasking** | **Done (Phase 12):** `WINDOWS_MANAGER` + Freeform `yaw`/`pitch`/`distance` (`Place Here`, `Panorama 3x`, `Reset Pos`), `t8vr_capture.dll`, offscreen/minimized WGC throttling | Live Multi-Slot Ergonomics Check |
 | **`F4` Glass Material & Depth** | **Done (Phase 10–11):** Phone SDF Glass (`panel.frag`) + synced PC `_blur_backdrop` `menu_rect` + `~1 Hz` `sceneLuminance` | Complete |
-| **`F5` Input w/o Eye Tracking** | **Head-Gaze + One-Euro + Dwell + JioDive Button + `KEYBD` + Gamepad `FocusNav` + `Win+H` Done**; Hand Pinch deferred | Whisper Voice + Low-FPS Hand Pinch (**Phase 13**) |
+| **`F5` Input w/o Eye Tracking** | **Done (Phase 13):** Head-Gaze + One-Euro + Dwell + JioDive Button + `KEYBD` + Gamepad `FocusNav` + **Phone-Mic Whisper Voice (`13.1`)** + **Low-FPS `MediaPipe` Hand-Pinch Ray w/ Hysteresis (`13.3`)** | Optional `whisper.cpp` / `mediapipe` binaries installable per `PROJECT_GUIDE.md`; Live A35 Sign-Off Pending USB |
 | **`F6` / `F10` Browser & Desktop Mirror** | **Done (Phase 12):** Curved DXGI/GDI Desktop + `132°` Ultrawide Preset + `WDA_EXCLUDEFROMCAPTURE` Spectator Mirror + Per-window WGC | Complete |
 | **`F7` Media Player + Theater** | **Done (Phase 11–12):** `PyAV` Planar YUV + `.srt` + `+5s` Seek + `Theater Black` + **`0.364 ms` GPU Ambient Light** + Head-Tracked Binaural Audio | Complete |
-| **`F8` Environments & Immersion Dial** | **Done (Phase 11):** `2048×1024` equirectangular `"studio"` / `"lounge"` / `"cinema"` / `"custom"` skyboxes (`skybox_env.py`) + Immersion Dial | Camera Peek (**Phase 13**) |
+| **`F8` Environments & Immersion Dial** | **Done (Phase 13):** `2048×1024` equirectangular `"studio"` / `"lounge"` / `"cinema"` / `"custom"` skyboxes (`skybox_env.py`) + Immersion Dial + **Seated Phone-Cam Peek & `F8` Immersion Backdrop (`13.2`)** + **`LumaDimStateMachine` (`< 0.14`)** | Live A35 Sign-Off Pending USB |
 | **`F9` Spatial Photos & Gallery** | **Done (Phase 11):** `Pictures` + `galleryFolders` still scan (`.png/.jpg/.webp`), `vr180`/`vr360`/`vr360_tb` stills, & `depth_card.py` `2.5D` parallax | Live A35 Sign-Off on Unlock |
-| **`F11` 6DoF & Guardian** | **Optional `--6dof`/`--peek` laptop-webcam ArUco kept CLI-only**; phone-camera VIO deferred | Lightweight Seated Phone-Cam VIO / Flow (**Phase 13**) |
+| **`F11` 6DoF & Guardian** | **Done (Phase 13):** Seated Phone-Cam VIO (`phone_vio_6dof.py`: IMU-derotated LK flow + `500 Hz` `PoseHistoryRing` SLERP + stationary yaw-bias lock + `OpenVinsAdapter` optional IPC stub), `Guardian` (`0.30–0.46 m`), & seamless `3DoF` fallback (`tau = 0.55 s`); legacy `--6dof`/`--peek` CLI kept separate | Optional `ov_msckf` / `T8VR_OPENVINS_PIPE`; Live A35 Sign-Off Pending USB |
 | **`F12` Spatial Audio** | **Done (Phase 12):** `BinauralSpatializer` (Woodworth ITD + head-shadow ILD) + `t8vr_audio.dll` WASAPI loopback + `VRAU` 4:1 IMA-ADPCM/PCM16 downlink to `PhoneAudioSink` | Live Earbud Spatial Pan Check |
 | **`F13` Streaming, Prediction & Lens Cal** | **Done (Phase 12):** `HEVC` Low-Delay, ABR, Client ATW + PTP `VRS1` Clock Sync + `17×17` `RGBA8` LUT Mesh (`lens_lut.py`) + `42mm` Preset | Camera Grid LUT Capture (Optional) |
 | **`F14` DRM / Mobile-Plan Apps** | **PC Desktop/Browsers Full HD**; no Android emulator bloat | Documented L3/SD limit; optional physical-device bridge only in **Phase 13+** |
-| **`F15` Persistence, KB & Profiles** | **Done (Phase 12):** `calib.json`, `window-layout.json`, `wifi_pair.json`, Stereo `KEYBD`, Bidirectional Win32↔Android Clipboard (`clipboard_sync.py`), `profiles/samsung_SM-A356E.json`, Multi-GPU `encoder_probe.py`, & `.mp4` `ClipRecorder` | Whisper Voice (**Phase 13**) |
-| **`F16` Comfort & Thermals** | **Measured `60/120 Hz` curves, 3-stage `ThermalGovernor.kt`, `20m` Break, Daltonization, TalkBack Done** | Keep monitoring skin/AP/RTX 4060 gates; `5V` fan + `--bfi` **Phase 13+** |
+| **`F15` Persistence, KB & Profiles** | **Done (Phase 13):** `calib.json`, `window-layout.json`, `wifi_pair.json`, Stereo `KEYBD`, Bidirectional Clipboard, `profiles/samsung_SM-A356E.json`, `encoder_probe.py`, `.mp4` `ClipRecorder`, & **Phone-Mic `16 kHz` IMA-ADPCM Whisper Voice Commands/Dictation (`13.1`)** | Optional `whisper.cpp` binary/model; Live A35 Sign-Off Pending USB |
+| **`F16` Comfort & Thermals** | **Done (Phase 13):** Measured `60/120 Hz` curves, 3-stage `ThermalGovernor.kt` + **Camera FPS step-down (`SKIN >= 38.5 °C -> 10 fps`, `>= 40.0 °C -> 0 fps / 3DoF`)**, `20m` Break, Daltonization, TalkBack | Live A35 Phase 11–13 Thermal Soak Pending USB; `5V` fan + `--bfi` out of scope |
 | **Hard Physical Limits (`KNOWN_LIMITS`)** | `2340×1080` SDE (~10–15 PPD), `90°` FOV fixed JioDive lenses, `60 Hz` blur vs `120 Hz` heat, Wi-Fi RF jitter | Honest optical/hardware ceilings documented in [KNOWN_LIMITS.md](KNOWN_LIMITS.md) |
 
 ---
@@ -92,25 +92,19 @@ Comparing the full `DiveOS` build spec (`F1–F16`) and `JioDive vs Apple Vision
   3. **PTP Sync, Measured Lens LUT, Clipboard, Profiles & Clip Recorder (`F13`, `F15`, `F2`, [clock_sync.py](pc-host/clock_sync.py), [lens_lut.py](pc-host/lens_lut.py), [clipboard_sync.py](pc-host/clipboard_sync.py), [clip_recorder.py](pc-host/clip_recorder.py), [encoder_probe.py](pc-host/encoder_probe.py), [device_profiles.py](pc-host/device_profiles.py)):** Added `VRS1` PTP offset/RTT ping on port `9944` tuning GL ATW `predictLeadSec`, `17×17` 16-bit `RGBA8` bilinear LUT warp in `VrGlRenderer.kt`, `42mm Aspheric` lens profile, Win32↔Android `ClipboardManager` sync, zero-overhead `.mp4` Annex-B clip recording (`captures/`), `profiles/samsung_SM-A356E.json` auto-resolution on `HELLO`, and multi-GPU `NVENC/AMF/QSV/x264` probing.
   4. **Verification Scope:** `81/81` host `pytest`, `10/10` `Phase10MenuTest`, `5/5` `Phase11MenuTest`, `4/4` `Phase12MenuTest` passed cleanly; `app-debug.apk` (`3,974,579` B) installed on `RZCY82B1JHY` (`SM-A356E`), verified briefly live at `60.0 fps` USB (`ddagrab`, `render 3.48–5.02 ms`, `nvenc 7.59–16.02 ms`, RTX 4060 `44°C`, A35 `32.0°C`) — extended interactive wearable audio/ultrawide session ready whenever phone is unlocked.
 
+- **Phase 13 — Chapter 3: Voice, Low-Heat Camera Passthrough, Hand Pinch & Seated 6DoF *(DONE & PC/Unit-Verified `Dec 13, 2026`, Live A35 Sign-Off Pending USB)***
+  > Preserves the **`60 Hz / 60 fps` Cool USB default** (`221 MHz` phone GPU, `3840×1776`, `30.0 Mbps` USB / `16.0 Mbps` Wi-Fi) with zero idle background threads or hardware handles when Phase 13 features are off, implemented strictly in lowest-heat/latency-risk order:
+  1. **13.1 Voice (`F15` / `F5` — Zero Camera Heat):** Phone mic `16 kHz` mono `VOICE_RECOGNITION` 4:1 IMA-ADPCM ([MicUplink.kt](android-client/app/src/main/java/com/t8vr/client/MicUplink.kt), `VRU1` `UPLINK_KIND_MIC_ADPCM`) -> [pc-host/voice_whisper.py](pc-host/voice_whisper.py) (`WhisperCppEngine` with clean fallback when `whisper.cpp` is absent, `parse_voice_intent` for shell commands `"open media"`, `"recenter"`, search, and URL dictation, `send_unicode_text` gated on `input_integrity_blocked`, and split `UplinkSendQueue` in `NetClient.kt` preserving `UPLINK_FLAG_END`).
+  2. **13.2 Seated Passthrough Peek & `F8` Immersion Blend (`F8`):** [PhoneCameraPipeline.kt](android-client/app/src/main/java/com/t8vr/client/PhoneCameraPipeline.kt) + [VrGlRenderer.kt](android-client/app/src/main/java/com/t8vr/client/VrGlRenderer.kt) Texture Unit 8 `u_cam_tex` + [pc-host/stereo_renderer.py](pc-host/stereo_renderer.py) `cam_backdrop` black void & `>= 0.035` punch-through guard + `resolvePassthroughBlend` + `LumaDimStateMachine` automatic dim-room warning (`< 0.14` for `2000 ms`, clear `>= 0.18` for `2000 ms`), with **zero `VRU1` camera uplink** when only Peek/Backdrop is active.
+  3. **13.3 Low-FPS Hand-Pinch Ray (`F5`):** Cropped/low-FPS camera uplink (`<= 20 fps` USB / `<= 15 fps` Wi-Fi) -> [pc-host/hand_pinch.py](pc-host/hand_pinch.py) (`MediaPipeHandDetector` with clean unavailable fallback, pinch hysteresis `<= 0.34` x2 / `>= 0.48`, `OneEuroFilter`, 1-slot `HandPinchWorker`), `apply_hand_pinch_to_gaze`, and [ThermalGovernor.kt](android-client/app/src/main/java/com/t8vr/client/ThermalGovernor.kt) step-down (`SKIN >= 38.5 °C -> 10 fps`, `>= 40.0 °C -> 0 fps`).
+  4. **13.4 Seated Visual-Inertial `6DoF` & Boundary (`F11`):** [pc-host/phone_vio_6dof.py](pc-host/phone_vio_6dof.py) (`PoseHistoryRing` `500 Hz` IMU SLERP, IMU-derotated LK optical flow, stationary yaw-bias drift lock `apply_yaw_bias_to_quat`, seated clamps `|px|,|pz| <= 0.42 m`, `|py| <= 0.28 m`, `Guardian` boundary fade `0.30..0.46 m`, `OpenVinsAdapter` optional IPC stub), with seamless `3DoF` fallback (`tau = 0.55 s`) on `"dark"`, `"low_features"`, or `"thermal"` (`SKIN >= 40.0 °C` / `thermalStatus >= 1`).
+  5. **Verification Scope:** **`137/137`** host `pytest` (`81` Phases 1–12 incl. `8/8` `test_phase12.py` + `56` Phase 13: `4` protocol, `31` voice, `12` vision, `9` integration; RTX 4060 `58 °C`, `15.60 W` on AC power), **`31/31`** Android unit tests (`10` `Phase10MenuTest`, `5` `Phase11MenuTest`, `4` `Phase12MenuTest`, `4` `Phase13MenuTest`, `8` `Phase13SensorsTest`), and `app-debug.apk` built cleanly; optional binaries (`whisper.cpp`, `mediapipe`, `ov_msckf`) were not installed on the test host (fallback & mock paths verified); `RZCY82B1JHY` currently disconnected.
+
 ---
 
 ## Forward Plan — Next Phases
 
-### Phase 9 / Phase 11–12 Interactive Phone Sign-Off *(When Headset Worn)*
-- **9.1 Live SteamVR / OpenXR Test:** Install Steam + SteamVR (`250820`), run `steamvr-driver/validate_live_steamvr.ps1`, verify `driver_t8vr.dll` `>= 59.5 fps` over `>= 10 min` with `0` Optimus LUID errors.
-- **9.2 Live A35 Headset Check:** Unlock `RZCY82B1JHY` and launch `t8-VR` (`app-debug.apk` already installed) to interactively test Phase 11 skyboxes/gallery and Phase 12 Phone Audio (`VRAU`), Ultrawide mode, Freeform `Place Here`, `42mm`/LUT warp, and `.mp4` clip capture inside JioDive.
-
----
-
-### Phase 13 — Chapter 3: Voice, Low-Heat Camera Passthrough, Hand Pinch & 6DoF *(Deferred Until Core Is Complete)*
-> Executed strictly in order of **lowest heat / latency risk first**, guarded by `ThermalGovernor.kt`:
-
-1. **PC Voice Commands & Dictation (`F15` / `F5` — Zero Camera Heat):**
-   - Stream compressed mono mic uplink from phone (or PC headset mic) into local `whisper.cpp` on PC for hands-free search, URL dictation, and shell commands (`"open media"`, `"recenter"`).
-2. **Seated Phone-Camera Passthrough Peek + Immersion Blend (`F8`):**
-   - Because phone→PC→phone camera passthrough incurs `~50–100 ms` lag (`diveos-build-spec.html §1`), keep it **seated-only** (or implement a tiny low-overhead direct phone camera backdrop quad with an automatic dim-room warning).
-3. **Low-FPS Hand-Pinch Ray (`F5`, `MediaPipe Hands` on PC):**
-   - Uplink cropped/low-FPS camera stream (`15–20 fps`) -> PC `MediaPipe Hands` thumb-index pinch with hysteresis; auto-step-down camera FPS if `SKIN >= 38.5 °C`.
-4. **Lightweight Seated Visual-Inertial `6DoF` & Boundary (`F11`):**
-   - Fuse low-rate phone-camera flow / `OpenVINS` with `500 Hz` IMU on PC for drift-free yaw lock, seated lean parallax, and `Guardian` boundary fade — falling back seamlessly to `3DoF` in dark rooms or high phone temp.
-- **Hardware Mod Notes (Out of Repo Scope):** External `5V` USB fan + graphite spreader sheet unlocks sustained `> 30 min` `120 Hz` sessions (`comfort_120hz.csv`); strictly opt-in `--bfi` tests and real-device HDMI/scrcpy DRM capture (`F14`) stay separate experiments.
+### Phase 9 / Phase 11–13 Interactive Phone Sign-Off *(When Hardware Connected & Headset Worn)*
+- **9.1 Live SteamVR / OpenXR Test:** Install Steam + SteamVR (`250820`), run `steamvr-driver/validate_live_steamvr.ps1`, verify `driver_t8vr.dll` `>= 59.5 fps` over `>= 10 min` with `0` Optimus LUID errors (on AC power / RTX 4060).
+- **9.2 Live A35 Headset Check (`RZCY82B1JHY`):** Reconnect and unlock `RZCY82B1JHY`, install the updated `app-debug.apk`, and launch `t8-VR` on AC power to interactively verify Phase 11 skyboxes/gallery, Phase 12 Phone Audio (`VRAU`), Ultrawide mode, Freeform `Place Here`, `42mm`/LUT warp, and `.mp4` clip capture, plus Phase 13 live Voice PTT/VAD, Seated Peek/`F8` Backdrop + dim-room warning, Hand-Pinch ray, Seated `6DoF`/Guardian, and empirical `BAT/SKIN/AP` + `RTX 4060` thermal logging (`38.5 °C` / `40.0 °C` step-down checks).
+- **Hardware Mod & Future Experiments (Out of Repo Scope):** External `5V` USB fan + graphite spreader sheet unlocks sustained `> 30 min` `120 Hz` sessions (`comfort_120hz.csv`); strictly opt-in `--bfi` tests and real-device HDMI/scrcpy DRM capture (`F14`) stay separate experiments.

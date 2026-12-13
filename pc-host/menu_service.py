@@ -15,6 +15,7 @@ from clipboard_sync import ClipboardSyncService
 from lens_lut import build_distortion_lut_mesh, get_lens_preset, save_distortion_lut
 from menu_library import IMAGE_EXTENSIONS, MenuLibrary
 from menu_protocol import HELLO, COMMAND, RESULT, STATE, TELEMETRY, CAPTURE, CATALOG, ASSET, MAX_PAYLOAD, ControlChannel
+from voice_whisper import VoiceIntent, VoiceUplinkSession
 from windows_services import foreground_integrity_blocked
 
 MODES = {"scene", "desktop", "media", "steamvr", "mtp", "windows"}
@@ -25,6 +26,7 @@ MUTATING_ACTIONS = {
     "mirror", "sharpen", "immersion", "set_skybox", "ambient_light", "media_step",
     "depth_card", "spatial_audio", "audio_output", "record", "lens_preset",
     "export_lut", "clipboard_push", "clipboard_pull", "device_info",
+    "voice_mode", "voice_inject", "peek", "cam_mix", "cam_backdrop", "hand_pinch", "cam_6dof",
 }
 
 
@@ -66,7 +68,12 @@ def _fit_state_payload(state: dict, max_bytes: int = MAX_PAYLOAD) -> dict:
                 slot["title"] = _truncate_utf8(slot["title"], cap)
         if _json_byte_len(trimmed) <= max_bytes:
             return trimmed
-    for opt_key in ("predLeadMs", "clockRttMs", "recordSec"):
+    for opt_key in (
+        "voiceSearchQuery", "voiceUiAction", "lastVoiceText", "cam6dofFallback",
+        "voiceBackend", "voiceSeq", "skinTempC", "camFps", "dimRoom",
+        "cam6dofTracking", "camMix", "camBackdrop", "handPinch", "cam6dof",
+        "peek", "voiceMode", "predLeadMs", "clockRttMs", "recordSec",
+    ):
         if opt_key in trimmed:
             trimmed.pop(opt_key, None)
             if _json_byte_len(trimmed) <= max_bytes:
@@ -82,6 +89,14 @@ def _fit_state_payload(state: dict, max_bytes: int = MAX_PAYLOAD) -> dict:
             trimmed[key] = _truncate_utf8(val, 16)
             if _json_byte_len(trimmed) <= max_bytes:
                 return trimmed
+    for cap in (48, 16, 0):
+        for slot in trimmed.get("windowSlots", []):
+            if isinstance(slot, dict) and isinstance(slot.get("id"), str) and len(slot["id"].encode("utf-8")) > cap:
+                slot["id"] = _truncate_utf8(slot["id"], cap)
+                if _json_byte_len(trimmed) <= max_bytes:
+                    return trimmed
+    if _json_byte_len(trimmed) > max_bytes and "windowSlots" in trimmed:
+        trimmed["windowSlots"] = []
     return trimmed
 
 
@@ -98,7 +113,8 @@ class MenuService:
     def __init__(self, content, content_lock, calib, calib_lock, save_calib, gaze, opentrack,
                  stop, quality: AdaptiveQuality, windows=None, library=None,
                  clipboard: ClipboardSyncService | None = None, recorder=None,
-                 device_resolver=None, clock_sync=None):
+                 device_resolver=None, clock_sync=None,
+                 voice_session: VoiceUplinkSession | None = None):
         self.content, self.content_lock = content, content_lock
         self.calib, self.calib_lock, self.save_calib = calib, calib_lock, save_calib
         self.gaze, self.opentrack, self.stop = gaze, opentrack, stop
@@ -107,6 +123,7 @@ class MenuService:
         self.recorder = recorder
         self.device_resolver = device_resolver
         self.clock_sync = clock_sync
+        self.voice_session = voice_session if voice_session is not None else VoiceUplinkSession()
         self._last_cmd_extra: dict | None = None
         self.library = library or MenuLibrary()
         q = self.library.config.get("quality", {})
@@ -133,6 +150,23 @@ class MenuService:
             "lens_preset": "jiodive_stock",
             "profile_name": "SM-A356E",
             "encoder_name": "hevc_nvenc",
+            "phone_peek": False,
+            "voice_mode": "off",
+            "cam_mix": 0.0,
+            "cam_backdrop": False,
+            "hand_pinch": False,
+            "cam_6dof": False,
+            "cam_6dof_tracking": False,
+            "cam_6dof_fallback": "",
+            "cam_fps": 0,
+            "cam_fps_received": False,
+            "skin_c": 0.0,
+            "dim_room": False,
+            "voice_backend": self.voice_session.backend_name,
+            "last_voice_text": "",
+            "voice_seq": 0,
+            "voice_ui_action": "",
+            "voice_search_query": "",
         }
         sky_cfg = self.library.config.get("skybox")
         if isinstance(sky_cfg, str) and sky_cfg.strip():
@@ -167,8 +201,28 @@ class MenuService:
             if channel is not self.channel:
                 return
         if kind == TELEMETRY:
+            skin_c_val = number(value["skinC"], 0.0, 85.0) if "skinC" in value else None
+            cam_fps_val = int(round(number(value["camFps"], 0.0, 30.0))) if "camFps" in value else None
+            dim_room_val: bool | None = None
+            if "dimRoom" in value:
+                raw_dim = value["dimRoom"]
+                if isinstance(raw_dim, bool):
+                    dim_room_val = raw_dim
+                elif isinstance(raw_dim, (int, float)) and math.isfinite(float(raw_dim)) and float(raw_dim) in (0.0, 1.0):
+                    dim_room_val = bool(int(raw_dim))
+                else:
+                    raise ValueError("invalid telemetry dimRoom")
             with self.lock:
                 self.quality.telemetry.update(value, time.monotonic())
+            if skin_c_val is not None or cam_fps_val is not None or dim_room_val is not None:
+                with self.content_lock:
+                    if skin_c_val is not None:
+                        self._set_c(self.content, "skin_c", round(skin_c_val, 2))
+                    if cam_fps_val is not None:
+                        self._set_c(self.content, "cam_fps", cam_fps_val)
+                        self._set_c(self.content, "cam_fps_received", True)
+                    if dim_room_val is not None:
+                        self._set_c(self.content, "dim_room", dim_room_val)
             if self.clock_sync is not None and "clockRttMs" in value:
                 try:
                     self.clock_sync.update_from_client_report(
@@ -296,7 +350,41 @@ class MenuService:
                 "spatialAudio": bool(self._get_c(c, "spatial_audio", True)),
                 "audioOutput": str(self._get_c(c, "audio_output", "pc")),
                 "lensPreset": str(self._get_c(c, "lens_preset", "jiodive_stock")),
+                "voiceMode": str(self._get_c(c, "voice_mode", "off")),
+                "peek": bool(self._get_c(c, "phone_peek", False)),
+                "camMix": round(float(self._get_c(c, "cam_mix", 0.0)), 2),
+                "camBackdrop": bool(self._get_c(c, "cam_backdrop", False)),
+                "handPinch": bool(self._get_c(c, "hand_pinch", False)),
+                "cam6dof": bool(self._get_c(c, "cam_6dof", False)),
             })
+            v_backend = str(self.voice_session.backend_name if self.voice_session is not None else self._get_c(c, "voice_backend", "unavailable"))
+            if v_backend and (v_backend != "unavailable" or state["voiceMode"] != "off"):
+                state["voiceBackend"] = v_backend
+            if bool(self._get_c(c, "cam_6dof_tracking", False)):
+                state["cam6dofTracking"] = True
+            cam_fps_val = int(self._get_c(c, "cam_fps", 0))
+            if cam_fps_val > 0 or bool(self._get_c(c, "cam_fps_received", False)):
+                state["camFps"] = cam_fps_val
+            skin_c_val = round(float(self._get_c(c, "skin_c", 0.0)), 1)
+            if skin_c_val > 0.0:
+                state["skinTempC"] = skin_c_val
+            if bool(self._get_c(c, "dim_room", False)):
+                state["dimRoom"] = True
+            last_v_text = _truncate_utf8(str(self._get_c(c, "last_voice_text", "")), 48)
+            if last_v_text:
+                state["lastVoiceText"] = last_v_text
+            v_seq = int(self._get_c(c, "voice_seq", 0))
+            if v_seq > 0:
+                state["voiceSeq"] = v_seq
+            v_ui = str(self._get_c(c, "voice_ui_action", ""))
+            if v_ui:
+                state["voiceUiAction"] = v_ui
+            v_q = _truncate_utf8(str(self._get_c(c, "voice_search_query", "")), 64)
+            if v_q:
+                state["voiceSearchQuery"] = v_q
+            c_fb = str(self._get_c(c, "cam_6dof_fallback", ""))
+            if c_fb:
+                state["cam6dofFallback"] = c_fb
             if c.mode == "desktop":
                 state["format"] = c.desktop_layout
         if self.recorder is not None:
@@ -542,6 +630,67 @@ class MenuService:
                     self._set_c(self.content, "profile_name", str(prof.get("id", "generic")))
                 self._last_cmd_extra = {"profile": prof.get("id", "generic")}
             return
+        if action == "voice_mode":
+            vm = str(value or "").strip().lower()
+            if vm not in ("off", "ptt", "vad"):
+                raise ValueError("Voice mode must be off, ptt, or vad")
+            with self.content_lock:
+                self._set_c(self.content, "voice_mode", vm)
+            if vm == "off" and self.voice_session is not None:
+                self.voice_session.reset()
+            self.last_send = 0.0
+            return
+        if action == "voice_inject":
+            if not isinstance(value, str):
+                raise ValueError("Expected voice text")
+            if len(value) > 240:
+                raise ValueError("Voice text exceeds 240 chars")
+            with self.content_lock:
+                kb_act = bool(self.content.kb_active)
+                search_act = str(self._get_c(self.content, "capture_owner", "none")) == "local_keyboard"
+            intent = self.voice_session.inject_text(value, kb_active=kb_act, search_active=search_act)
+            self._last_cmd_extra = self.apply_voice_intent(intent, raw_text=value)
+            self.last_send = 0.0
+            return
+        if action == "peek":
+            if not isinstance(value, bool):
+                raise ValueError("Expected a switch")
+            with self.content_lock:
+                self._set_c(self.content, "phone_peek", value)
+            self.last_send = 0.0
+            return
+        if action == "cam_mix":
+            v = round(number(value, 0.0, 1.0), 3)
+            with self.content_lock:
+                self._set_c(self.content, "cam_mix", v)
+            self.last_send = 0.0
+            return
+        if action == "cam_backdrop":
+            if not isinstance(value, bool):
+                raise ValueError("Expected a switch")
+            with self.content_lock:
+                self._set_c(self.content, "cam_backdrop", value)
+            self.last_send = 0.0
+            return
+        if action == "hand_pinch":
+            if not isinstance(value, bool):
+                raise ValueError("Expected a switch")
+            with self.content_lock:
+                self._set_c(self.content, "hand_pinch", value)
+            self.last_send = 0.0
+            return
+        if action == "cam_6dof":
+            if not isinstance(value, bool):
+                raise ValueError("Expected a switch")
+            with self.content_lock:
+                self._set_c(self.content, "cam_6dof", value)
+                if value:
+                    self._set_c(self.content, "cam_fps_received", False)
+                else:
+                    self._set_c(self.content, "cam_6dof_tracking", False)
+                    self._set_c(self.content, "cam_6dof_fallback", "")
+            self.last_send = 0.0
+            return
         if action == "mode" and value == "windows":
             if not (self.windows and self.windows.available):
                 raise ValueError("Build the Windows capture helper first")
@@ -643,6 +792,87 @@ class MenuService:
                     raise ValueError("Unknown menu command")
         if action in MUTATING_ACTIONS:
             self.last_send = 0.0
+
+    def apply_voice_intent(self, intent: VoiceIntent | None, raw_text: str | None = None) -> dict:
+        """Apply a parsed `VoiceIntent` to ContentState/gaze and return RESULT metadata."""
+        if intent is None or intent.kind == "none":
+            with self.content_lock:
+                cur_seq = int(self._get_c(self.content, "voice_seq", 0))
+            return {
+                "voiceSeq": cur_seq,
+                "voiceText": "",
+                "voiceUiAction": "",
+                "voiceSearchQuery": "",
+            }
+
+        raw_str = (raw_text if raw_text is not None else intent.raw_text or "").strip()
+        last_text = _truncate_utf8(raw_str, 48)
+        ui_action = intent.ui_action
+        search_query = _truncate_utf8(intent.query, 64) if intent.kind == "search" else ""
+
+        do_left_click = False
+        text_to_type = ""
+        with self.content_lock:
+            c = self.content
+            blocked = bool(c.input_integrity_blocked)
+            mode = c.mode
+            cur_seq = int(self._get_c(c, "voice_seq", 0))
+            sess_seq = int(self.voice_session.seq) if self.voice_session is not None else 0
+            seq = sess_seq if sess_seq > cur_seq else (cur_seq + 1)
+            self._set_c(c, "voice_seq", seq)
+            backend = self.voice_session.backend_name if self.voice_session is not None else "unavailable"
+            self._set_c(c, "voice_backend", backend)
+            self._set_c(c, "last_voice_text", last_text)
+            self._set_c(c, "voice_ui_action", ui_action)
+            self._set_c(c, "voice_search_query", search_query)
+
+            if intent.kind == "shell":
+                act = intent.action
+                if act == "recenter":
+                    c.sv_recenter_seq += 1
+                    c.recenter_6dof_req = True
+                elif act == "mode":
+                    target_mode = str(intent.value or "")
+                    if target_mode in MODES and (target_mode != "windows" or (self.windows and self.windows.available)):
+                        c.mode = target_mode
+                elif act == "theater":
+                    enabled = bool(intent.value)
+                    c.theater_mode = enabled
+                    if enabled:
+                        if c.environment != "cinema":
+                            self._set_c(c, "prev_environment", c.environment)
+                        c.environment = "cinema"
+                        self._set_c(c, "immersion", 1.0)
+                    else:
+                        if self._get_c(c, "immersion", 0.0) >= 0.99:
+                            self._set_c(c, "immersion", 0.0)
+                        if c.environment == "cinema":
+                            prev = self._get_c(c, "prev_environment", "studio")
+                            c.environment = prev if prev in ("studio", "lounge", "custom") else "studio"
+                elif act == "play_toggle":
+                    c.toggle_pause_req = True
+                elif act == "peek":
+                    self._set_c(c, "phone_peek", bool(intent.value))
+                elif act == "click" and not blocked:
+                    if mode == "media":
+                        c.toggle_pause_req = True
+                    else:
+                        do_left_click = True
+            elif intent.kind in ("url", "dictation") and not blocked:
+                text_to_type = str(intent.text or "")
+
+        if do_left_click and self.gaze is not None:
+            self.gaze.perform_click("left")
+        elif text_to_type and self.gaze is not None:
+            self.gaze.send_unicode_text(text_to_type)
+
+        self.last_send = 0.0
+        return {
+            "voiceSeq": seq,
+            "voiceText": last_text,
+            "voiceUiAction": ui_action,
+            "voiceSearchQuery": search_query,
+        }
 
     def step_media(self, delta: int) -> bool:
         with self.lock:

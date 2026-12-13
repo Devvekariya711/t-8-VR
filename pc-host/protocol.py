@@ -18,9 +18,20 @@ CALIB_MAGIC = 0x31435256  # "VRC1" little-endian
 INPUT_MAGIC = 0x31495256  # "VRI1" little-endian
 AUDIO_MAGIC = 0x55415256  # "VRAU" little-endian (48 kHz spatial stereo downlink)
 SYNC_MAGIC = 0x31535256   # "VRS1" little-endian (32B PTP-style clock sync ping/pong)
+UPLINK_MAGIC = 0x31555256 # "VRU1" little-endian (Phase 13 mic + low-FPS camera uplink)
 AUTH_CHALLENGE_MAGIC = 0x31415256  # "VRA1" little-endian
 AUTH_RESPONSE_MAGIC = 0x32415256   # "VRA2" little-endian
 AUTH_RESULT_MAGIC = 0x33415256     # "VRA3" little-endian
+
+UPLINK_HEADER_BYTES = 24
+UPLINK_MAX_PAYLOAD_BYTES = 65536
+UPLINK_KIND_MIC_PCM16 = 1
+UPLINK_KIND_MIC_ADPCM = 2
+UPLINK_KIND_CAM_GRAY8 = 3
+UPLINK_KIND_CAM_JPEG = 4
+UPLINK_FLAG_END = 1 << 0
+UPLINK_FLAG_PTT = 1 << 1
+UPLINK_FLAG_DIM = 1 << 2
 
 FLAG_KEYFRAME = 1 << 0
 FLAG_CODEC_HEVC = 1 << 1
@@ -79,6 +90,10 @@ AUDIO_CODEC_IMA_ADPCM = 1
 
 # ClockSyncPacket (bidirectional on port 9944): magic(I), seq(I), t1_client_ns(Q), t2_host_ns(Q), t3_host_ns(Q) -> 32 bytes
 SYNC_STRUCT = struct.Struct("<IIQQQ")
+
+# UplinkPacketHeader (Phone -> PC on port 9944):
+# magic(I), stream_kind(H), flags(H), seq(I), payload_len(I), ts_ns(Q) -> 24 bytes
+UPLINK_STRUCT = struct.Struct("<IHHIIQ")
 
 # Wi-Fi mutual challenge-response authentication structs:
 # Challenge (PC -> Phone): magic(I), version(I), nonce(16s) -> 24 bytes
@@ -264,6 +279,62 @@ class ClockSyncPacket:
         if magic != SYNC_MAGIC:
             raise ValueError(f"Invalid sync magic: 0x{magic:08x}")
         return cls(seq=seq, t1_client_ns=t1, t2_host_ns=t2, t3_host_ns=t3)
+
+
+@dataclass(slots=True)
+class UplinkHeader:
+    """24-byte VRU1 uplink header for mic audio and low-rate phone camera frames."""
+
+    stream_kind: int
+    flags: int
+    seq: int
+    payload_len: int
+    ts_ns: int
+
+    def pack(self) -> bytes:
+        if self.payload_len < 0 or self.payload_len > UPLINK_MAX_PAYLOAD_BYTES:
+            raise ValueError(f"Uplink payload_len out of range: {self.payload_len}")
+        return UPLINK_STRUCT.pack(
+            UPLINK_MAGIC,
+            self.stream_kind & 0xFFFF,
+            self.flags & 0xFFFF,
+            self.seq & 0xFFFFFFFF,
+            self.payload_len & 0xFFFFFFFF,
+            self.ts_ns & 0xFFFFFFFFFFFFFFFF,
+        )
+
+    def pack_frame(self, payload: bytes) -> bytes:
+        if len(payload) != self.payload_len:
+            raise ValueError(f"Payload length {len(payload)} != header payload_len {self.payload_len}")
+        return self.pack() + payload
+
+    @classmethod
+    def unpack(cls, data: bytes) -> UplinkHeader:
+        if len(data) != UPLINK_STRUCT.size:
+            raise ValueError(f"Expected {UPLINK_STRUCT.size} bytes, got {len(data)}")
+        magic, stream_kind, flags, seq, payload_len, ts_ns = UPLINK_STRUCT.unpack(data)
+        if magic != UPLINK_MAGIC:
+            raise ValueError(f"Invalid uplink magic: 0x{magic:08x}")
+        if payload_len > UPLINK_MAX_PAYLOAD_BYTES:
+            raise ValueError(f"Uplink payload_len exceeds {UPLINK_MAX_PAYLOAD_BYTES}: {payload_len}")
+        return cls(
+            stream_kind=stream_kind,
+            flags=flags,
+            seq=seq,
+            payload_len=payload_len,
+            ts_ns=ts_ns,
+        )
+
+
+def pack_uplink_frame(stream_kind: int, flags: int, seq: int, ts_ns: int, payload: bytes) -> bytes:
+    """Pack a complete VRU1 uplink packet (24-byte header + payload)."""
+    return UplinkHeader(
+        stream_kind=stream_kind,
+        flags=flags,
+        seq=seq,
+        payload_len=len(payload),
+        ts_ns=ts_ns,
+    ).pack_frame(payload)
 
 
 @dataclass(slots=True)

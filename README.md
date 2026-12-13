@@ -5,7 +5,7 @@ Offloads 2-eye 3D rendering to your **RTX 4060 Laptop GPU** (`NVENC` ultra-low-l
 See:
 - [PROJECT_GUIDE.md](PROJECT_GUIDE.md) — Complete status, features, and every hotkey / JioDive / HUD / gamepad control.
 - [PLAN.md](PLAN.md) — Chapter 1 verified architecture & telemetry (`120 Hz` vs `60 Hz` Exynos thermal data).
-- [ROADMAP.md](ROADMAP.md) — Chapter 2 validation, image clarity, comfort/accessibility & final wrap-up log.
+- [ROADMAP.md](ROADMAP.md) — Chapter 2 & 3 validation, Spatial Shell, Spatial Audio, Phase 13 Voice/Passthrough/Hand-Pinch/6DoF & verification log.
 - [KNOWN_LIMITS.md](KNOWN_LIMITS.md) — Honest ground truth separating measured metrics, estimates, and physical hardware limits.
 
 ## VR Menu & Work Split
@@ -21,7 +21,7 @@ To enable PC window capture, build the native helper from the project root with 
 1. Plug your Galaxy A35 into the PC over USB (USB Debugging enabled; keep **Battery Protection -> Maximum** on so battery stops charging at 80–85%).
 2. Double-click the **`t-8-VR`** Desktop shortcut (or [t-8-VR.bat](t-8-VR.bat)) — opens the streamlined PC launcher defaulting to **USB Desktop Cinema @ `60 Hz` Cool**, **`2K-Eye Sharp` (`3840×1776`, `1920×1776`/eye)**, **`30.0 Mbps` HEVC**, and launches **t8-VR** on your phone.
    - **JioDive Physical Clicker:** Short-press to **Left Click** where you look on your curved monitor (or **Play/Pause** in Media mode / **Trigger Click** in SteamVR / **Type hovered key** when `KEYBD` is open); **hold `0.5s`** to **Recenter Yaw**; **keep holding to `1.4s`** to toggle the in-VR **Gaze `KEYBD`**.
-   - **Bluetooth / USB Gamepad on Phone:** `A`/`R2`=Click, `B`/`L2`=Right-Click (or Backspace in `KEYBD`), `X`=Double-Click, `L1`/`Search`=Toggle `KEYBD`, `R1`=Windows Dictation (`Win+H`), `Y`/`Start`=Recenter, `D-Pad`/`Hat`/`Left Stick`=Scroll & Seek `-10s/+10s`, `Select`/`Menu`=SteamVR Menu / Esc.
+   - **Bluetooth / USB Gamepad on Phone:** `A`/`R2`=Click, `B`/`L2`=Right-Click (or Backspace in `KEYBD`), `X`=Double-Click, `L1`/`Search`=Toggle `KEYBD`, `R1`=Windows Dictation (`Win+H`) when `Voice Mic` is `Off` or Push-to-Talk hold when `Voice Mic` is `PTT (R1)`, `Y`/`Start`=Recenter, `D-Pad`/`Hat`/`Left Stick`=Scroll & Seek `-10s/+10s`, `Select`/`Menu`=Control Center / Esc.
 3. *(SteamVR DirectMode Driver — Live Validation Ready)* Install **Steam** and **SteamVR**, then run [Setup_SteamVR_Driver.bat](Setup_SteamVR_Driver.bat) or:
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File e:\time-pass\t-8-VR\steamvr-driver\validate_live_steamvr.ps1
@@ -76,20 +76,28 @@ To enable PC window capture, build the native helper from the project root with 
    - `R`: Recenter Yaw | `H`: Toggle OpenTrack UDP `127.0.0.1:4242`
 
 4. Open the **t8-VR** app (`com.t8vr.client`) on your Galaxy A35 and slide it into your **JioDive** headset.
-   - Starts in cool defaults automatically: **USB + 60 Hz OLED (`221 MHz` GPU) + 35% Dim + CAS:MED Sharpening + Thermal Governor AUTO + 20-min Break Reminder + ATW/Lens Warp + Auto-Hide HUD (5s after connecting)**.
-   - Streamlined bottom HUD (`6` TalkBack-labeled buttons): **`DIM`** (`35%` / `15%` / `70%`), **`USB`/`WIFI`**, **`FIT`** (`IPD -/+`, `ZOOM -/+`, `60Hz COOL`/`120Hz SMOOTH`, `RESET`, `CAS:MED`/`HIGH`/`OFF`, `GOV:AUTO`/`OFF`, `BRK:20M`/`OFF`, `CB:OFF`/`PROT`/`DEUT`/`TRIT`), **`KEYBD`** (world-locked 650ms dwell QWERTY + `Win+H` dictation), **`CENTER`**, **`HIDE`**.
+   - Starts in cool defaults automatically: **USB + 60 Hz OLED (`221 MHz` GPU) + 35% Dim + CAS:MED Sharpening + Thermal Governor AUTO + 20-min Break Reminder + ATW/Lens Warp + Auto-Hide HUD (5s after connecting)** (all Phase 13 voice/camera features stay off with zero idle overhead until enabled).
+   - **Control Center (`MENU`) & `Settings -> Sensors`:** Header quick buttons **`cc:voice`** (toggles phone-mic `Off`/`PTT`) and **`cc:peek`** (toggles Seated Camera Peek). Inside `Settings -> Sensors` (`st:*`): `Voice Mic` (`Off` / `PTT (R1)` / `Auto VAD`, `16 kHz` IMA-ADPCM), `Cam Peek`, `Passthrough Blend` (`0–100%`), `F8 Immersion Backdrop`, `Hand Pinch Ray`, `Seated Cam 6DoF`, `Recenter 6DoF`, and live `Cam / Skin` readout.
+   - Streamlined bottom HUD (`6` TalkBack-labeled buttons): **`DIM`** (`35%` / `15%` / `70%`), **`USB`/`WIFI`**, **`FIT`** (`IPD -/+`, `ZOOM -/+`, `60Hz COOL`/`120Hz SMOOTH`, `RESET`, `CAS:MED`/`HIGH`/`OFF`, `GOV:AUTO`/`OFF`, `BRK:20M`/`OFF`, `CB:OFF`/`PROT`/`DEUT`/`TRIT`), **`KEYBD`** (world-locked 650ms dwell QWERTY + `Win+H` / phone-mic Voice button), **`CENTER`**, **`HIDE`**.
+
+## Optional Phase 13 Dependencies & Fallbacks
+
+Phase 13 features degrade cleanly without crashing if optional external binaries/packages are not installed:
+- **`whisper.cpp` (Voice Commands & Dictation):** Resolved via `T8VR_WHISPER_BIN` / `T8VR_WHISPER_MODEL`, then `pc-host/bin/` (`whisper-cli.exe` / `main.exe`) & `pc-host/models/` (`ggml-tiny.en.bin` / `ggml-base.en.bin`), then `PATH`. Absent binary/model returns `""` cleanly.
+- **`MediaPipe Hands` (Hand-Pinch Ray):** Uses Python `mediapipe` if installed in `.venv`; cleanly inactive (`available = False`) otherwise.
+- **`OpenVINS` (Optional External VIO):** Uses `T8VR_OPENVINS_PIPE` or `ov_msckf` if present; otherwise falls back seamlessly to the built-in `lk_imu` tracker (IMU-derotated Lucas-Kanade optical flow + `500 Hz` IMU SLERP + Kalman filter).
 
 ## Development & Verification
 
-- **PC Host Unit & GPU/NVENC Tests:**
+- **PC Host Unit & GPU/NVENC Tests (`137/137` — run on AC power / High-Performance GPU for RTX 4060 `ModernGL` tests):**
   ```powershell
   e:\time-pass\t-8-VR\.venv\Scripts\pytest.exe -v e:\time-pass\t-8-VR\pc-host\tests
   ```
 
-- **Build & Install Android Client APK:**
+- **Run Android Unit Tests (`31/31`), Build & Install APK:**
   ```powershell
   Push-Location e:\time-pass\t-8-VR\android-client
-  & "$env:USERPROFILE\.gradle\wrapper\dists\gradle-9.5.0-all\aca6g93cdtcf0oapcfka748qh\gradle-9.5.0\bin\gradle.bat" assembleDebug --no-daemon
+  & "$env:USERPROFILE\.gradle\wrapper\dists\gradle-9.5.0-all\aca6g93cdtcf0oapcfka748qh\gradle-9.5.0\bin\gradle.bat" testDebugUnitTest assembleDebug --no-daemon
   Pop-Location
   & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r e:\time-pass\t-8-VR\android-client\app\build\outputs\apk\debug\app-debug.apk
   ```

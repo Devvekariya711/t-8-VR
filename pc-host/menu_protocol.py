@@ -8,7 +8,16 @@ import threading
 from collections import deque
 from typing import Any
 
-from protocol import INPUT_MAGIC, POSE_MAGIC, CALIB_MAGIC, SYNC_MAGIC
+from protocol import (
+    CALIB_MAGIC,
+    INPUT_MAGIC,
+    POSE_MAGIC,
+    SYNC_MAGIC,
+    UPLINK_HEADER_BYTES,
+    UPLINK_MAGIC,
+    UPLINK_MAX_PAYLOAD_BYTES,
+    UPLINK_STRUCT,
+)
 
 INPUT_ACTION_MENU_HELLO = 17
 MENU_MAGIC = 0x314D5256  # VRM1
@@ -54,6 +63,18 @@ class MessageReader:
                 if len(self.buffer) < size:
                     break
                 out.append((SYNC_MAGIC, bytes(self.buffer[:size])))
+            elif magic == UPLINK_MAGIC:
+                if not self.from_phone:
+                    raise ValueError("VRU1 uplink is only accepted when from_phone=True")
+                if len(self.buffer) < UPLINK_HEADER_BYTES:
+                    break
+                _, stream_kind, flags, seq, payload_len, ts_ns = UPLINK_STRUCT.unpack_from(self.buffer)
+                if payload_len > UPLINK_MAX_PAYLOAD_BYTES:
+                    raise ValueError(f"uplink payload exceeds {UPLINK_MAX_PAYLOAD_BYTES} bytes: {payload_len}")
+                size = UPLINK_HEADER_BYTES + payload_len
+                if len(self.buffer) < size:
+                    break
+                out.append((UPLINK_MAGIC, (stream_kind, flags, seq, ts_ns, bytes(self.buffer[UPLINK_HEADER_BYTES:size]))))
             else:
                 expected = (POSE_MAGIC, INPUT_MAGIC) if self.from_phone else (CALIB_MAGIC,)
                 if magic not in expected:

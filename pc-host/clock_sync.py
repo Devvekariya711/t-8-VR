@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass
 
@@ -20,10 +21,21 @@ class ClockSyncEstimator:
     """Tracks PC-phone one-way clock offset, smoothed RTT, and scanout prediction horizon."""
 
     def __init__(self, base_lead_ms: float = 16.0) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._base_lead_ms = max(4.0, min(40.0, float(base_lead_ms)))
         self._stats = ClockSyncStats(prediction_lead_ms=self._base_lead_ms)
         self._last_rtt_ms: float = 0.0
+
+    def _snapshot_locked(self) -> ClockSyncStats:
+        s = self._stats
+        return ClockSyncStats(
+            samples=s.samples,
+            rtt_ms=round(s.rtt_ms, 2),
+            min_rtt_ms=round(s.min_rtt_ms, 2),
+            jitter_ms=round(s.jitter_ms, 2),
+            clock_offset_ns=s.clock_offset_ns,
+            prediction_lead_ms=round(s.prediction_lead_ms, 2),
+        )
 
     def record_exchange(
         self,
@@ -59,18 +71,14 @@ class ClockSyncEstimator:
                 6.0,
                 min(38.0, 0.5 * s.rtt_ms + self._base_lead_ms * 0.75 + s.jitter_ms * 0.5),
             )
-            return ClockSyncStats(
-                samples=s.samples,
-                rtt_ms=s.rtt_ms,
-                min_rtt_ms=s.min_rtt_ms,
-                jitter_ms=s.jitter_ms,
-                clock_offset_ns=s.clock_offset_ns,
-                prediction_lead_ms=s.prediction_lead_ms,
-            )
+            return self._snapshot_locked()
 
     def update_from_client_report(self, rtt_ms: float, offset_ns: int) -> ClockSyncStats:
         """Accept smoothed RTT/offset reported back from the Android client."""
-        rtt = max(0.0, min(500.0, float(rtt_ms)))
+        raw_rtt = float(rtt_ms)
+        if not math.isfinite(raw_rtt) or raw_rtt <= 0.0:
+            return self.snapshot()
+        rtt = max(0.0, min(500.0, raw_rtt))
         with self._lock:
             s = self._stats
             s.samples += 1
@@ -79,7 +87,7 @@ class ClockSyncEstimator:
                 s.min_rtt_ms = rtt
             s.clock_offset_ns = int(offset_ns)
             s.prediction_lead_ms = max(6.0, min(38.0, 0.5 * rtt + self._base_lead_ms * 0.75))
-            return self.snapshot()
+            return self._snapshot_locked()
 
     def recommended_lead_sec(self, encode_ms: float = 10.0) -> float:
         with self._lock:
@@ -88,12 +96,4 @@ class ClockSyncEstimator:
 
     def snapshot(self) -> ClockSyncStats:
         with self._lock:
-            s = self._stats
-            return ClockSyncStats(
-                samples=s.samples,
-                rtt_ms=round(s.rtt_ms, 2),
-                min_rtt_ms=round(s.min_rtt_ms, 2),
-                jitter_ms=round(s.jitter_ms, 2),
-                clock_offset_ns=s.clock_offset_ns,
-                prediction_lead_ms=round(s.prediction_lead_ms, 2),
-            )
+            return self._snapshot_locked()

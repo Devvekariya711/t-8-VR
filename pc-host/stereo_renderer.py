@@ -310,6 +310,7 @@ uniform vec2 u_gaze_uv;
 uniform float u_gaze_active;
 uniform float u_sharpen;
 uniform int u_sub_active;
+uniform int u_cam_backdrop;
 in vec2 v_tex_uv;
 out vec4 frag_color;
 
@@ -353,6 +354,9 @@ void main() {
         float ga = clamp(u_gaze_active, 0.0, 1.0);
         rgb = mix(rgb, vec3(0.15, 0.92, 1.0), ring * 0.9 * ga);
         rgb = mix(rgb, vec3(1.0), dot_c * 0.95 * ga);
+    }
+    if (u_cam_backdrop == 1) {
+        rgb = max(rgb, vec3(0.035));
     }
     frag_color = vec4(rgb, 1.0);
 }
@@ -398,6 +402,7 @@ uniform float u_gaze_active;
 uniform float u_sharpen;
 uniform vec4 u_atlas;
 uniform int u_pass;
+uniform int u_cam_backdrop;
 in vec2 v_panel_uv;
 in vec2 v_tex_uv;
 out vec4 frag_color;
@@ -466,6 +471,9 @@ void main() {
     }
     rgb = mix(rgb, bezelCol, bezelMask);
 
+    if (u_cam_backdrop == 1) {
+        rgb = max(rgb, vec3(0.035));
+    }
     float edgeAlpha = 1.0 - smoothstep(-aa, aa, d);
     frag_color = vec4(rgb, edgeAlpha);
 }
@@ -809,6 +817,7 @@ class StereoTestRenderer:
         self.gaze_uv = (0.5, 0.5)
         self.gaze_active: float | bool = 0.0
         self.theater_mode = False
+        self.cam_backdrop = False
         self.environment = "studio"
         self.immersion = 0.0
         self.ambient_lighting = True
@@ -1047,6 +1056,8 @@ class StereoTestRenderer:
         prog["u_ambient_strength"].value = float(strength)
 
     def _draw_skybox_for_eye(self, head_rot_bytes: bytes) -> None:
+        if self.cam_backdrop:
+            return
         eff_imm = self._effective_immersion()
         sky_gain = 1.0 - eff_imm
         sky_tex = self._get_active_skybox_tex()
@@ -1087,17 +1098,18 @@ class StereoTestRenderer:
         eff_imm = self._effective_immersion()
         sky_gain = 1.0 - eff_imm
 
-        # Floor grid (dimmed in theater cinema mode, pure OLED black in Theater void)
-        floor_model = np.eye(4, dtype=np.float32)
-        self.scene_prog["u_is_floor"].value = 1
-        base_floor = 1.0 if self.content_mode == "scene" else 0.25
-        self.scene_prog["u_floor_brightness"].value = base_floor * sky_gain
-        self.scene_prog["u_screen_dist"].value = float(self.screen_distance_m)
-        amb_strength = self._amb_active_strength if self.content_mode in ("cinema", "windows") else 0.0
-        self._bind_ambient_tex(self.scene_prog, amb_strength)
-        self.scene_prog["u_model"].write(floor_model.T.tobytes())
-        self.scene_prog["u_mvp"].write((vp @ floor_model).T.tobytes())
-        self.floor_vao.render(moderngl.TRIANGLES)
+        if not self.cam_backdrop:
+            # Floor grid (dimmed in theater cinema mode, pure OLED black in Theater void)
+            floor_model = np.eye(4, dtype=np.float32)
+            self.scene_prog["u_is_floor"].value = 1
+            base_floor = 1.0 if self.content_mode == "scene" else 0.25
+            self.scene_prog["u_floor_brightness"].value = base_floor * sky_gain
+            self.scene_prog["u_screen_dist"].value = float(self.screen_distance_m)
+            amb_strength = self._amb_active_strength if self.content_mode in ("cinema", "windows") else 0.0
+            self._bind_ambient_tex(self.scene_prog, amb_strength)
+            self.scene_prog["u_model"].write(floor_model.T.tobytes())
+            self.scene_prog["u_mvp"].write((vp @ floor_model).T.tobytes())
+            self.floor_vao.render(moderngl.TRIANGLES)
 
         if self.content_mode == "windows":
             active_slots = []
@@ -1116,6 +1128,7 @@ class StereoTestRenderer:
             self._bind_media_textures(p)
             p["u_vp"].write(vp.T.tobytes())
             p["u_sharpen"].value = float(max(0.0, min(1.0, self.pc_sharpen)))
+            p["u_cam_backdrop"].value = 1 if self.cam_backdrop else 0
             p["u_center_y"].value = 1.65
             yaws = (-60.0, 0.0, 60.0)
 
@@ -1165,6 +1178,7 @@ class StereoTestRenderer:
             self.cinema_prog["u_gaze_uv"].value = self.gaze_uv
             self.cinema_prog["u_gaze_active"].value = float(max(0.0, min(1.0, float(self.gaze_active))))
             self.cinema_prog["u_sharpen"].value = float(max(0.0, min(1.0, self.pc_sharpen)))
+            self.cinema_prog["u_cam_backdrop"].value = 1 if self.cam_backdrop else 0
             if self.sub_active and self.sub_rgba_tex is not None:
                 self.sub_rgba_tex.use(location=4)
                 self.cinema_prog["u_sub_tex"].value = 4
@@ -1526,7 +1540,7 @@ class StereoTestRenderer:
         self.ctx.viewport = (0, 0, self.width, self.height)
         eff_imm = self._effective_immersion()
         sky_gain = 1.0 - eff_imm
-        if eff_imm >= 0.999:
+        if self.cam_backdrop or eff_imm >= 0.999:
             clear_col = (0.0, 0.0, 0.0, 1.0)
         elif self.content_mode == "scene":
             clear_col = (0.015 * sky_gain, 0.02 * sky_gain, 0.04 * sky_gain, 1.0)

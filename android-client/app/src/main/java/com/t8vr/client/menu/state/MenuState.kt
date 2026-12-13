@@ -17,6 +17,7 @@ enum class SettingsTab(val title: String) {
     LENS("Lens"),
     COMFORT("Comfort"),
     SYSTEM("System"),
+    SENSORS("Sensors"),
 }
 
 enum class ConnectionPhase {
@@ -136,12 +137,29 @@ data class MenuSnapshot(
     val lutEnabled: Boolean = false,
     val clockRttMs: Float = 0f,
     val versionName: String = "0.1.0",
+    val voiceMode: String = "off",
+    val voiceBackend: String = "unavailable",
+    val lastVoiceText: String = "",
+    val voiceSeq: Int = 0,
+    val voiceUiAction: String = "",
+    val voiceSearchQuery: String = "",
+    val peek: Boolean = false,
+    val camMix: Float = 0f,
+    val camBackdrop: Boolean = false,
+    val handPinch: Boolean = false,
+    val cam6dof: Boolean = false,
+    val cam6dofTracking: Boolean = false,
+    val cam6dofFallback: String = "",
+    val camFps: Int = 0,
+    val skinTempC: Float = Float.NaN,
+    val dimRoom: Boolean = false,
 )
 
 sealed class MenuEvent {
     data object Close : MenuEvent()
     data object Recenter : MenuEvent()
     data class OpenScreen(val screen: ScreenId) : MenuEvent()
+    data class OpenSettingsTab(val tab: SettingsTab) : MenuEvent()
     data class SelectSettingsTab(val tab: SettingsTab) : MenuEvent()
     data object Back : MenuEvent()
     data object OpenKeyboard : MenuEvent()
@@ -202,6 +220,14 @@ sealed class MenuEvent {
     data object ToggleLut : MenuEvent()
     data object ToggleUltrawide : MenuEvent()
     data class SyncClipboard(val toPc: Boolean = true) : MenuEvent()
+    data class SetVoiceMode(val mode: String) : MenuEvent()
+    data object ToggleQuickVoice : MenuEvent()
+    data class SetPeek(val enabled: Boolean) : MenuEvent()
+    data class SetCamMix(val value: Float) : MenuEvent()
+    data class SetCamBackdrop(val enabled: Boolean) : MenuEvent()
+    data class SetHandPinch(val enabled: Boolean) : MenuEvent()
+    data class SetCam6Dof(val enabled: Boolean) : MenuEvent()
+    data object Recenter6Dof : MenuEvent()
     data object DismissToast : MenuEvent()
     data object DismissDialog : MenuEvent()
 }

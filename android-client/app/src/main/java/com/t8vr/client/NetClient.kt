@@ -2,6 +2,7 @@ package com.t8vr.client
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.IOException
 import java.net.DatagramPacket
@@ -58,10 +59,11 @@ class NetClient(
         private set
     private val pendingMenu = ArrayDeque<ByteArray>()
 
-    // Single-slot latest pose mailbox + lossless input event queue
+    // Single-slot latest pose mailbox + lossless input event queue + separated mic/cam uplink queues
     private val poseLock = Object()
     private var hasPendingPose = false
     private val pendingInputs = ArrayDeque<ByteArray>()
+    private val pendingUplink = UplinkSendQueue()
     private var inputSeq = 0
     private var pendingSeq = 0
     private var pendingTsNs = 0L
@@ -243,6 +245,21 @@ class NetClient(
         }
     }
 
+    fun submitUplink(
+        streamKind: Int,
+        flags: Int,
+        seq: Int,
+        payload: ByteArray,
+        tsNs: Long = System.nanoTime(),
+    ) {
+        if (!poseConnected || payload.size > Protocol.UPLINK_MAX_PAYLOAD_BYTES) return
+        val pkt = Protocol.packUplink(streamKind, flags, seq, tsNs, payload)
+        synchronized(poseLock) {
+            pendingUplink.enqueue(streamKind, flags, pkt)
+            poseLock.notifyAll()
+        }
+    }
+
     private fun poseLoop() {
         val pktBuf = ByteBuffer.allocate(Protocol.POSE_PACKET_BYTES)
         val raw = pktBuf.array()
@@ -260,7 +277,7 @@ class NetClient(
                 }
                 poseConnected = true
                 menuReady = false
-                synchronized(poseLock) { pendingMenu.clear(); pendingInputs.clear() }
+                synchronized(poseLock) { pendingMenu.clear(); pendingInputs.clear(); pendingUplink.clear() }
                 authNeeded = false
                 statusHint = if (videoConnected) "Connected" else "Waiting for video stream..."
                 onConnectionChanged(poseConnected, videoConnected)
@@ -320,6 +337,7 @@ class NetClient(
                 var syncSeq = 1
                 val syncRaw = ByteArray(Protocol.SYNC_PACKET_BYTES)
                 val flushedInputs = ArrayList<ByteArray>(4)
+                val flushedMic = ArrayList<ByteArray>(8)
                 while (running.get()) {
                     var sendPose = false
                     var seq = 0
@@ -329,9 +347,11 @@ class NetClient(
                     var y = 0f
                     var z = 0f
                     flushedInputs.clear()
+                    flushedMic.clear()
                     var menuPacket: ByteArray? = null
+                    var camUplinkPacket: ByteArray? = null
                     synchronized(poseLock) {
-                        while (running.get() && !hasPendingPose && pendingInputs.isEmpty() && pendingMenu.isEmpty()) {
+                        while (running.get() && !hasPendingPose && pendingInputs.isEmpty() && pendingMenu.isEmpty() && pendingUplink.isEmpty()) {
                             poseLock.wait(200)
                         }
                         if (!running.get()) break
@@ -343,6 +363,8 @@ class NetClient(
                         }
                         menuPacket = urgentCapture?.also { pendingMenu.remove(it) }
                             ?: if (pendingMenu.isNotEmpty()) pendingMenu.removeFirst() else null
+                        pendingUplink.drainMic(flushedMic)
+                        camUplinkPacket = pendingUplink.pollLatestCam()
                         if (hasPendingPose) {
                             sendPose = true
                             seq = pendingSeq
@@ -354,14 +376,15 @@ class NetClient(
                             hasPendingPose = false
                         }
                     }
-                    // Pose is always written before menu/catalog traffic on this socket.
+                    // Pose is always written before menu/catalog/uplink traffic on this socket.
                     // On Wi-Fi, cap TCP pose upload to ~80 Hz so reverse-channel ACKs do not choke video airtime.
                     if (sendPose && targetHost != Protocol.DEFAULT_HOST) {
                         val nowNs = System.nanoTime()
                         if (nowNs - lastPoseTxNs < 12_500_000L) {
                             sendPose = false
+                        } else {
+                            lastPoseTxNs = nowNs
                         }
-                        lastPoseTxNs = nowNs
                     }
                     if (sendPose) {
                         Protocol.packPose(pktBuf, seq, ts, w, x, y, z)
@@ -375,6 +398,8 @@ class NetClient(
                     }
                     for (inPkt in flushedInputs) out.write(inPkt)
                     menuPacket?.let { out.write(it) }
+                    for (micPkt in flushedMic) out.write(micPkt)
+                    camUplinkPacket?.let { out.write(it) }
                     val nowSyncNs = System.nanoTime()
                     if (nowSyncNs - lastSyncTxNs >= 500_000_000L) {
                         lastSyncTxNs = nowSyncNs
@@ -427,7 +452,7 @@ class NetClient(
                 }
                 onVideoReconnect()
 
-                val dis = DataInputStream(sock.getInputStream())
+                val dis = DataInputStream(BufferedInputStream(sock.getInputStream(), 256 * 1024))
                 val magicBytes = ByteArray(4)
                 val magicBuf = ByteBuffer.wrap(magicBytes).order(ByteOrder.LITTLE_ENDIAN)
                 val audioHdrBytes = ByteArray(12)
@@ -619,5 +644,84 @@ class NetClient(
                 }
             }
         }
+    }
+}
+
+/**
+ * Pure-JVM uplink send queue separating:
+ * - `camQueue`: 2-slot drop-oldest mailbox for `CAM_GRAY8` / `CAM_JPEG`
+ * - `micQueue`: bounded FIFO queue (capacity 64) for `MIC_PCM16` / `MIC_ADPCM` that never evicts `UPLINK_FLAG_END`
+ */
+class UplinkSendQueue(
+    private val camCapacity: Int = 2,
+    private val micCapacity: Int = 64,
+) {
+    private data class QueuedMicPacket(
+        val flags: Int,
+        val bytes: ByteArray,
+    )
+
+    private val camQueue = ArrayDeque<ByteArray>(camCapacity)
+    private val micQueue = ArrayDeque<QueuedMicPacket>(micCapacity)
+
+    val camSize: Int
+        get() = camQueue.size
+
+    val micSize: Int
+        get() = micQueue.size
+
+    fun isEmpty(): Boolean = camQueue.isEmpty() && micQueue.isEmpty()
+
+    fun clear() {
+        camQueue.clear()
+        micQueue.clear()
+    }
+
+    fun enqueue(streamKind: Int, flags: Int, packet: ByteArray) {
+        when (streamKind) {
+            Protocol.UPLINK_KIND_MIC_PCM16, Protocol.UPLINK_KIND_MIC_ADPCM -> {
+                val isEnd = (flags and Protocol.UPLINK_FLAG_END) != 0
+                if (micQueue.size < micCapacity) {
+                    micQueue.addLast(QueuedMicPacket(flags, packet))
+                } else if (isEnd) {
+                    var dropIdx = -1
+                    for (i in micQueue.size - 1 downTo 0) {
+                        if ((micQueue[i].flags and Protocol.UPLINK_FLAG_END) == 0) {
+                            dropIdx = i
+                            break
+                        }
+                    }
+                    if (dropIdx >= 0) {
+                        micQueue.removeAt(dropIdx)
+                        micQueue.addLast(QueuedMicPacket(flags, packet))
+                    }
+                }
+            }
+            Protocol.UPLINK_KIND_CAM_GRAY8, Protocol.UPLINK_KIND_CAM_JPEG -> {
+                while (camQueue.size >= camCapacity) {
+                    camQueue.removeFirst()
+                }
+                camQueue.addLast(packet)
+            }
+            else -> {
+                while (camQueue.size >= camCapacity) {
+                    camQueue.removeFirst()
+                }
+                camQueue.addLast(packet)
+            }
+        }
+    }
+
+    fun drainMic(out: MutableList<ByteArray>) {
+        while (micQueue.isNotEmpty()) {
+            out.add(micQueue.removeFirst().bytes)
+        }
+    }
+
+    fun pollLatestCam(): ByteArray? {
+        if (camQueue.isEmpty()) return null
+        val latest = camQueue.removeLast()
+        camQueue.clear()
+        return latest
     }
 }

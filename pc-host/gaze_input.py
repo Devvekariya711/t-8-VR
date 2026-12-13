@@ -373,6 +373,12 @@ class GazeMouseController:
         self.backend.send_unicode_text(chr(codepoint))
         return True
 
+    def send_unicode_text(self, text: str) -> bool:
+        if not text or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+            return False
+        self.backend.send_unicode_text(text)
+        return True
+
     def tap_virtual_key(self, vk_code: int) -> bool:
         if vk_code <= 0 or vk_code > 0xFF:
             return False

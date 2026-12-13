@@ -97,6 +97,33 @@ class VideoDecoder(
         }
     }
 
+    private fun configureCodecFormat(mime: String, w: Int, h: Int, highPerf: Boolean): MediaFormat =
+        MediaFormat.createVideoFormat(mime, w, h).apply {
+            if (highPerf) {
+                setInteger(MediaFormat.KEY_MAX_WIDTH, 4096)
+                setInteger(MediaFormat.KEY_MAX_HEIGHT, 1920)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, if (w > 2560) 60 else 120)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+            }
+            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+
+    private fun startCodecInstance(mime: String, w: Int, h: Int, highPerf: Boolean): MediaCodec {
+        val fmt = configureCodecFormat(mime, w, h, highPerf)
+        val mc = MediaCodec.createDecoderByType(mime)
+        try {
+            mc.configure(fmt, outputSurface, null, 0)
+            mc.start()
+            return mc
+        } catch (t: Throwable) {
+            try {
+                mc.release()
+            } catch (_: Throwable) {
+            }
+            throw t
+        }
+    }
+
     private fun ensureCodec(isHevc: Boolean): MediaCodec? = synchronized(feedLock) {
         if (!running.get()) return null
         val current = codec
@@ -104,23 +131,23 @@ class VideoDecoder(
 
         releaseCodec()
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val fmt = MediaFormat.createVideoFormat(mime, videoWidth, videoHeight).apply {
-            setInteger(MediaFormat.KEY_MAX_WIDTH, 4096)
-            setInteger(MediaFormat.KEY_MAX_HEIGHT, 1920)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-        }
-        val mc = MediaCodec.createDecoderByType(mime)
-        try {
-            mc.configure(fmt, outputSurface, null, 0)
-            mc.start()
-        } catch (t: Throwable) {
+        // Configure at <= 2340x1080 baseline first (Exynos C2 scales dynamically on SPS/VPS)
+        // and fall back cleanly to safe conservative flags if device rejects highPerf configure.
+        val initW = videoWidth.coerceIn(320, 2340)
+        val initH = videoHeight.coerceIn(240, 1080)
+        var usedW = initW
+        var usedH = initH
+        val mc = try {
+            startCodecInstance(mime, initW, initH, highPerf = true)
+        } catch (firstErr: Throwable) {
+            Log.w("T8VR", "MediaCodec highPerf init failed (${firstErr.message}); retrying safe 1080p init")
+            usedW = 2340
+            usedH = 1080
             try {
-                mc.release()
-            } catch (_: Throwable) {
+                Thread.sleep(40)
+            } catch (_: InterruptedException) {
             }
-            throw t
+            startCodecInstance(mime, usedW, usedH, highPerf = false)
         }
         if (!running.get()) {
             try {
@@ -133,7 +160,7 @@ class VideoDecoder(
             }
             return null
         }
-        Log.i("T8VR", "MediaCodec started: name=${mc.name} mime=$mime ${videoWidth}x${videoHeight}")
+        Log.i("T8VR", "MediaCodec started: name=${mc.name} mime=$mime ${usedW}x${usedH}")
         codec = mc
         activeIsHevc = isHevc
         return mc
@@ -218,7 +245,18 @@ class VideoDecoder(
             } catch (e: Exception) {
                 Log.e("T8VR", "MediaCodec feed error (${e.javaClass.simpleName}): ${e.message}")
                 releaseCodec()
-                resetWaitForKeyframe()
+                if (isKey) {
+                    synchronized(queueLock) {
+                        if (frameDeque.isEmpty()) {
+                            frameDeque.addFirst(framePkt)
+                            needKeyframe = false
+                        } else {
+                            needKeyframe = true
+                        }
+                    }
+                } else {
+                    resetWaitForKeyframe()
+                }
                 try {
                     Thread.sleep(150)
                 } catch (_: InterruptedException) {
@@ -245,12 +283,14 @@ class VideoDecoder(
                 if (outIdx >= 0) {
                     val frameId = ((info.presentationTimeUs + 5_000L) / 10_000L).toInt()
                     val nowNs = System.nanoTime()
-                    metaRing.find(frameId)?.let { entry ->
-                        val decMs = (nowNs - entry.recvDoneNs) / 1_000_000f
-                        lastDecodeMs = if (lastDecodeMs == 0f) decMs else lastDecodeMs * 0.85f + decMs * 0.15f
+                    decodedFrames++
+                    if (decodedFrames > 3) {
+                        metaRing.find(frameId)?.let { entry ->
+                            val decMs = (nowNs - entry.recvDoneNs) / 1_000_000f
+                            lastDecodeMs = if (lastDecodeMs == 0f) decMs else lastDecodeMs * 0.85f + decMs * 0.15f
+                        }
                     }
                     mc.releaseOutputBuffer(outIdx, true)
-                    decodedFrames++
 
                     if (fpsWindowStartNs == 0L) fpsWindowStartNs = nowNs
                     fpsCount++

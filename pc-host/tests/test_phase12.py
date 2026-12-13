@@ -184,6 +184,10 @@ def test_wire_audio_and_clock_sync_roundtrip() -> None:
 
 def test_clock_sync_estimator_prediction_lead() -> None:
     est = ClockSyncEstimator(base_lead_ms=12.0)
+    # Uninitialized client telemetry report (0.0 ms) must be a non-blocking no-op
+    ignored = est.update_from_client_report(0.0, 0)
+    assert ignored.samples == 0
+
     # 4 ms RTT (4,000,000 ns) with +1,000,000,000 ns host offset
     stats = est.record_exchange(
         t1_client_ns=10_000_000,
@@ -195,6 +199,12 @@ def test_clock_sync_estimator_prediction_lead() -> None:
     assert abs(stats.rtt_ms - 4.0) < 0.05
     assert abs(stats.clock_offset_ns - 1_000_000_000) < 200_000
     assert 0.006 <= est.recommended_lead_sec(encode_ms=10.0) <= 0.045
+
+    # Updating from client report must not deadlock while holding _lock
+    rep = est.update_from_client_report(6.4, 987_654)
+    assert rep.samples == 2
+    assert abs(rep.rtt_ms - 6.4) < 0.05
+    assert rep.clock_offset_ns == 987_654
 
 
 def test_freeform_windows_visibility_and_ultrawide_renderer(tmp_path: Path) -> None:
@@ -363,6 +373,8 @@ def test_menu_service_phase12_commands_and_state_budget(tmp_path: Path) -> None:
     ch = _DummyChannel()
     try:
         svc.attach(ch)
+        svc.receive(ch, TELEMETRY, {"maxMbps": 80, "clockRttMs": 0.0, "clockOffsetNs": 0})
+        svc.receive(ch, TELEMETRY, {"maxMbps": 80, "clockRttMs": 4.2, "clockOffsetNs": 555_000})
         for cid, act, val in (
             (1, "spatial_audio", False),
             (2, "audio_output", "phone"),

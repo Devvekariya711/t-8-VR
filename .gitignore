@@ -33,6 +33,8 @@ pc-host/.menu-cache/
 pc-host/window-layout.json
 pc-host/native/build/
 pc-host/lens_lut.json
+pc-host/bin/
+pc-host/models/
 captures/
 Thumbs.db
 .DS_Store

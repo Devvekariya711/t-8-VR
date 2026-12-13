@@ -138,6 +138,8 @@ fun emitLabel(
     pressScale: Float = 1f,
     maxChars: Int = 38,
     hover: Float = 0f,
+    alignRight: Boolean = false,
+    rightEdgeDeg: Float = cxDeg + maxWidthDeg * 0.5f,
 ) {
     if (text.isEmpty()) return
     val slot = ctx.textAtlas.addText(
@@ -151,7 +153,11 @@ fun emitLabel(
     )
     val hw = slot.widthDeg * 0.5f
     val hh = slot.heightDeg * 0.5f
-    val qCx = if (alignLeft) (leftEdgeDeg + hw * pressScale) else cxDeg
+    val qCx = when {
+        alignLeft -> leftEdgeDeg + hw * pressScale
+        alignRight -> rightEdgeDeg - hw * pressScale
+        else -> cxDeg
+    }
     ctx.batch.addQuad(
         cxDeg = qCx,
         cyDeg = cyDeg,
@@ -625,7 +631,7 @@ class TileWidget(
         val fgG = if (darkFg) 0.08f else 1f
         val fgB = if (darkFg) 0.10f else 1f
 
-        val iconY = if (sublabel.isEmpty()) cy + 1.2f else cy + 1.75f
+        val iconY = if (sublabel.isEmpty()) cy + 1.2f else cy + 1.65f
         val showSpinner = pendingSinceMs > 0L && (nowMs - pendingSinceMs) >= 300L
         if (showSpinner) {
             ctx.batch.addArcDot(
@@ -640,17 +646,17 @@ class TileWidget(
                 pressScale = sc,
             )
         } else {
-            emitLucideIcon(ctx, iconName, xDeg, iconY, 3.3f, fgR, fgG, fgB, disMul, pressScale = sc)
+            emitLucideIcon(ctx, iconName, xDeg, iconY, 3.2f, fgR, fgG, fgB, disMul, pressScale = sc)
         }
 
-        val titleY = if (sublabel.isEmpty()) cy - 1.85f else cy - 1.15f
+        val titleY = if (sublabel.isEmpty()) cy - 1.85f else cy - 0.90f
         emitLabel(
             ctx, title, xDeg, titleY, ctx.tokens.deg.textSmall, true,
             wDeg - 1.4f, fgR, fgG, fgB, disMul, pressScale = sc,
         )
         if (sublabel.isNotEmpty()) {
             emitLabel(
-                ctx, sublabel, xDeg, cy - 2.95f, 1.38f, false,
+                ctx, sublabel, xDeg, cy - 2.45f, 1.35f, false,
                 wDeg - 1.4f, fgR, fgG, fgB, (if (darkFg) 0.72f else c.text2) * disMul, pressScale = sc,
             )
         }
@@ -698,22 +704,28 @@ class ListRowWidget(
         val fgG = if (darkFg) 0.08f else 1f
         val fgB = if (darkFg) 0.10f else 1f
 
-        val pad = 1.6f
+        val pad = 1.4f
         val hasIcon = !iconName.isNullOrEmpty() && ctx.iconAtlas[iconName!!] != null
         if (hasIcon) {
-            emitLucideIcon(ctx, iconName, xDeg - wDeg * 0.5f + pad + 1.4f, cy, 2.8f, fgR, fgG, fgB, disMul, pressScale = sc)
+            emitLucideIcon(ctx, iconName, xDeg - wDeg * 0.5f + pad + 1.3f, cy, 2.7f, fgR, fgG, fgB, disMul, pressScale = sc)
         }
-        val textLeft = xDeg - wDeg * 0.5f + pad + (if (hasIcon) 3.6f else 0f)
+        val textLeft = xDeg - wDeg * 0.5f + pad + (if (hasIcon) 3.4f else 0f)
+        val rightEdge = xDeg + wDeg * 0.5f - pad - (if (trailingChevron) 2.8f else 0.4f)
+        val hasTrail = trailingText.isNotEmpty()
+        val trailingSlotW = if (hasTrail) kotlin.math.min(16.0f, wDeg * 0.46f) else 0f
+        val leftUsed = textLeft - (xDeg - wDeg * 0.5f)
+        val rightUsed = (xDeg + wDeg * 0.5f) - rightEdge
+        val titleMaxW = (wDeg - leftUsed - rightUsed - (if (hasTrail) trailingSlotW + 0.8f else 0.4f)).coerceAtLeast(6.0f)
         emitLabel(
             ctx, title, xDeg, cy, ctx.tokens.deg.textBody, false,
-            wDeg - 18.0f, fgR, fgG, fgB, disMul,
+            titleMaxW, fgR, fgG, fgB, disMul,
             alignLeft = true, leftEdgeDeg = textLeft, pressScale = sc,
         )
-        if (trailingText.isNotEmpty()) {
-            val rightAnchor = xDeg + wDeg * 0.5f - pad - (if (trailingChevron) 3.0f else 1.2f) - 5.8f
+        if (hasTrail) {
             emitLabel(
-                ctx, trailingText, rightAnchor, cy, ctx.tokens.deg.textSmall, true,
-                14.5f, fgR, fgG, fgB, (if (darkFg) 0.8f else c.text2) * disMul, pressScale = sc,
+                ctx, trailingText, rightEdge, cy, ctx.tokens.deg.textSmall, true,
+                trailingSlotW, fgR, fgG, fgB, (if (darkFg) 0.8f else c.text2) * disMul,
+                pressScale = sc, alignRight = true, rightEdgeDeg = rightEdge,
             )
         }
         if (trailingChevron) {

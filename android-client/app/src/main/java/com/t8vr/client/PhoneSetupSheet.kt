@@ -112,8 +112,9 @@ class PhoneSetupSheet(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = SpatialTokens.typeBold
             background = roundBg(bgColor, 0x42FFFFFF, 16)
-            setPadding(dp(16), dp(10), dp(16), dp(10))
-            minHeight = dp(48)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            minHeight = dp(40)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             attachSpringPress(this)
             setOnClickListener { onClick() }
         }
@@ -122,25 +123,26 @@ class PhoneSetupSheet(
     private fun buildUi(): FrameLayout {
         val overlay = FrameLayout(context).apply {
             setBackgroundColor(0xFF0A111A.toInt())
-        }
-
-        val scroll = ScrollView(context).apply {
-            isVerticalScrollBarEnabled = false
-        }
-        val centerWrap = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(18), dp(20), dp(24))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
         }
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundBg(0xFF131F2E.toInt(), 0x40FFFFFF, 26)
-            setPadding(dp(22), dp(20), dp(22), dp(20))
-            layoutParams = LinearLayout.LayoutParams(dp(580), ViewGroup.LayoutParams.WRAP_CONTENT)
+            background = roundBg(0xFF131F2E.toInt(), 0x40FFFFFF, 22)
+            setPadding(dp(18), dp(12), dp(18), dp(12))
         }
 
-        // Header
+        val scroll = ScrollView(context).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = dp(4)
+            }
+        }
+        val scrollBody = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // Header (pinned above scrollable setup controls)
         val hdr = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -153,15 +155,15 @@ class PhoneSetupSheet(
             TextView(context).apply {
                 text = "t-8-VR Setup"
                 setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                 typeface = SpatialTokens.typeBold
             },
         )
         titleCol.addView(
             TextView(context).apply {
-                text = "Galaxy A35 + JioDive · Prepare before slipping phone in"
+                text = "Galaxy A35 + JioDive · Prepare before inserting"
                 setTextColor(0xB3FFFFFF.toInt())
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             },
         )
         statusPill = TextView(context).apply {
@@ -177,7 +179,7 @@ class PhoneSetupSheet(
         card.addView(hdr)
 
         // Connection Mode Row
-        card.addView(sectionTitle("Connection"))
+        scrollBody.addView(sectionTitle("Connection"))
         val linkRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
@@ -189,7 +191,7 @@ class PhoneSetupSheet(
         }
         linkRow.addView(btnUsb)
         linkRow.addView(btnWifi)
-        card.addView(linkRow)
+        scrollBody.addView(linkRow)
 
         // Inline Wi-Fi IP + Pair Code Box
         wifiBox = LinearLayout(context).apply {
@@ -245,10 +247,10 @@ class PhoneSetupSheet(
             },
         )
         wifiBox.addView(wifiBtns)
-        card.addView(wifiBox)
+        scrollBody.addView(wifiBox)
 
         // Display & Accessibility Grid
-        card.addView(sectionTitle("Display & Comfort"))
+        scrollBody.addView(sectionTitle("Display & Comfort"))
         val row1 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         btnHz = makePillButton("60Hz Cool") { callbacks.onToggleRefresh() }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
@@ -262,12 +264,12 @@ class PhoneSetupSheet(
         row1.addView(btnHz)
         row1.addView(btnCas)
         row1.addView(btnDim)
-        card.addView(row1)
+        scrollBody.addView(row1)
 
         val row2 = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(8)
+                topMargin = dp(6)
             }
         }
         btnRecline = makePillButton("Recline: OFF") { callbacks.onToggleRecline() }.apply {
@@ -282,9 +284,11 @@ class PhoneSetupSheet(
         row2.addView(btnRecline)
         row2.addView(btnSolid)
         row2.addView(btnMotion)
-        card.addView(row2)
+        scrollBody.addView(row2)
+        scroll.addView(scrollBody)
+        card.addView(scroll)
 
-        // Enter VR Countdown & Actions
+        // Pinned Enter VR Countdown & Actions (always visible even when 5 GHz Wi-Fi expands)
         countdownLabel = TextView(context).apply {
             text = ""
             setTextColor(0xFF7BE8FF.toInt())
@@ -293,7 +297,7 @@ class PhoneSetupSheet(
             gravity = Gravity.CENTER
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(14)
+                topMargin = dp(8)
             }
         }
         countdownBar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -309,7 +313,7 @@ class PhoneSetupSheet(
         val ctaRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(16)
+                topMargin = dp(10)
             }
         }
         btnEnterVr = makePillButton("Insert Phone (3s) -> Enter VR", 0xFF1572A1.toInt()) {
@@ -327,20 +331,21 @@ class PhoneSetupSheet(
         ctaRow.addView(btnEnterNow)
         card.addView(ctaRow)
 
-        centerWrap.addView(card)
-        scroll.addView(centerWrap)
-        overlay.addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        overlay.addView(
+            card,
+            FrameLayout.LayoutParams(dp(580), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER_HORIZONTAL),
+        )
         return overlay
     }
 
     private fun sectionTitle(title: String): TextView = TextView(context).apply {
         text = title
         setTextColor(0x88FFFFFF.toInt())
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
         typeface = SpatialTokens.typeBold
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(14)
-            bottomMargin = dp(6)
+            topMargin = dp(8)
+            bottomMargin = dp(4)
         }
     }
 
