@@ -1,12 +1,32 @@
-# t-8-VR — Low-Latency PC-Rendered VR Streamer (Galaxy A35 + JioDive)
+# t-8-VR
 
-Offloads 2-eye 3D rendering to your **RTX 4060 Laptop GPU** (`NVENC` ultra-low-latency HEVC/H.264 + `16x` anisotropic mipmaps) while turning your **Samsung Galaxy A35 5G** into a cool-running **500 Hz IMU sender + hardware `MediaCodec` decoder + single-pass OpenGL ES 3.0 ATW/CAS/lens-warp viewer** over USB (`adb reverse`).
+Stream a Windows desktop or stereo scene to a Galaxy A35 inside a JioDive headset. The PC renders and encodes both views. The phone decodes the stream, uses the latest head rotation to adjust it and corrects lens distortion.
 
-See:
-- [PROJECT_GUIDE.md](PROJECT_GUIDE.md) — Complete status, features, and every hotkey / JioDive / HUD / gamepad control.
-- [PLAN.md](PLAN.md) — Chapter 1 verified architecture & telemetry (`120 Hz` vs `60 Hz` Exynos thermal data).
-- [ROADMAP.md](ROADMAP.md) — Chapter 2 & 3 validation, Spatial Shell, Spatial Audio, Phase 13 Voice/Passthrough/Hand-Pinch/6DoF & verification log.
-- [KNOWN_LIMITS.md](KNOWN_LIMITS.md) — Honest ground truth separating measured metrics, estimates, and physical hardware limits.
+[Setup & controls](PROJECT_GUIDE.md) · [Engineering journal](JOURNEY_MAP.md) · [Measurements](KNOWN_LIMITS.md) · [Contribute](#contribute) · [Issues](https://github.com/Devvekariya711/t-8-VR/issues) · [Releases](https://github.com/Devvekariya711/t-8-VR/releases) · [Commit history](https://github.com/Devvekariya711/t-8-VR/commits/main/)
+
+| Virtual desktop | Gaze keyboard |
+| --- | --- |
+| ![Desktop in the headset](docs/journey_assets/04_desktop_2k_sharp.png) | ![Gaze-controlled keyboard](docs/journey_assets/07_gaze_keyboard.png) |
+
+## Why two refresh modes?
+
+On an RTX 4060 laptop and Galaxy A35, the 60 Hz run produced less surface warming. The 120 Hz setting gives smoother head turns. Both logs cover 1,200 seconds and start at different temperatures, so the comparison does not isolate refresh rate.
+
+| Display | Surface at start | At 20 minutes | Change |
+| --- | ---: | ---: | ---: |
+| [60 Hz log](comfort_60hz.csv) | 32.4 °C | 36.8 °C | +4.4 °C |
+| [120 Hz log](comfort_120hz.csv) | 33.5 °C | 39.5 °C | +6.0 °C |
+
+## First build on Windows
+
+Run the PowerShell examples from the repository root. Set up Python and install the [PC dependencies](pc-host/requirements.txt) before opening the launcher.
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r pc-host\requirements.txt
+```
+
+Open [android-client](android-client) in Android Studio, sync Gradle and run the app on the phone. For command-line builds, use a compatible Gradle installation on your PATH. This checkout does not bundle the wrapper. See the [design plan](PLAN.md) and [roadmap](ROADMAP.md) for implementation history.
 
 ## VR Menu & Work Split
 
@@ -16,7 +36,7 @@ Streaming starts at **30 Mbps**. The host can raise the rate gradually while pho
 
 To enable PC window capture, build the native helper from the project root with `powershell -NoProfile -ExecutionPolicy Bypass -File pc-host/native/build_capture.ps1`. App and video lists scan on demand; copy `pc-host/menu.example.json` to `pc-host/menu.json` to set a media folder or quality ceiling.
 
-## Quick Start (1-Click Desktop Launcher)
+## Launch over USB
 
 1. Plug your Galaxy A35 into the PC over USB (USB Debugging enabled; keep **Battery Protection -> Maximum** on so battery stops charging at 80–85%).
 2. Double-click the **`t-8-VR`** Desktop shortcut (or [t-8-VR.bat](t-8-VR.bat)) — opens the streamlined PC launcher defaulting to **USB Desktop Cinema @ `60 Hz` Cool**, **`2K-Eye Sharp` (`3840×1776`, `1920×1776`/eye)**, **`30.0 Mbps` HEVC**, and launches **t8-VR** on your phone.
@@ -24,7 +44,7 @@ To enable PC window capture, build the native helper from the project root with 
    - **Bluetooth / USB Gamepad on Phone:** `A`/`R2`=Click, `B`/`L2`=Right-Click (or Backspace in `KEYBD`), `X`=Double-Click, `L1`/`Search`=Toggle `KEYBD`, `R1`=Windows Dictation (`Win+H`) when `Voice Mic` is `Off` or Push-to-Talk hold when `Voice Mic` is `PTT (R1)`, `Y`/`Start`=Recenter, `D-Pad`/`Hat`/`Left Stick`=Scroll & Seek `-10s/+10s`, `Select`/`Menu`=Control Center / Esc.
 3. *(SteamVR DirectMode Driver — Live Validation Ready)* Install **Steam** and **SteamVR**, then run [Setup_SteamVR_Driver.bat](Setup_SteamVR_Driver.bat) or:
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File e:\time-pass\t-8-VR\steamvr-driver\validate_live_steamvr.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\steamvr-driver\validate_live_steamvr.ps1
    ```
    *(Pre-registration & DX11 harness verified locally; live `vrserver.exe` run starts automatically once Steam & SteamVR are installed.)*
 
@@ -32,40 +52,40 @@ To enable PC window capture, build the native helper from the project root with 
 
    ```powershell
    # Default Mode: Curved PC Desktop Cinema, USB @ 60fps 2K-per-eye (3840x1776) 30.0 Mbps HEVC:
-   e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py
+   .\.venv\Scripts\python.exe .\pc-host\server.py
 
    # Quality Presets (native=2340x1080, balanced=3520x1620, 2k=3840x1776 default, max=4096x1888):
-   e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --quality balanced
+   .\.venv\Scripts\python.exe .\pc-host\server.py --quality balanced
 
    # Untethered 5 GHz Wi-Fi 2K-Eye Mode (30 Mbps starting rate, adaptive up to the configured ceiling):
-   e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --wifi --quality 2k
+   .\.venv\Scripts\python.exe .\pc-host\server.py --wifi --quality 2k
    # Optional: --pin XXXX-XXXX (set custom Pair Code) or --new-pair (rotate Pair Code)
 
    # Comfort / Motion-Clarity Test: 120fps on USB @ 30.0 Mbps HEVC:
-   e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --fps 120
+   .\.venv\Scripts\python.exe .\pc-host\server.py --fps 120
    ```
 
    Optional content & diagnostic modes:
    - **Virtual Desktop + OpenTrack (3D SBS games / cockpit sims):**
      ```powershell
-     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --stereo sbs --opentrack
+     .\.venv\Scripts\python.exe .\pc-host\server.py --stereo sbs --opentrack
      ```
    - **VR / 3D Media Player (auto-detects `_180`, `_360`, `_360_tb`, `_sbs`, `_ou` from filename):**
      ```powershell
-     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py "D:\videos\demo_180_sbs.mp4"
+     .\.venv\Scripts\python.exe .\pc-host\server.py "D:\videos\demo_180_sbs.mp4"
      ```
    - **Spectator Mirror & `.srt` Subtitles (`--mirror`, `--srt`):**
      ```powershell
-     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --mirror --srt "D:\videos\movie.srt"
+     .\.venv\Scripts\python.exe .\pc-host\server.py --mirror --srt "D:\videos\movie.srt"
      ```
    - **240 fps Slow-Motion MTP & PC Pre-Sharpen A/B (`--sharpen`, Windows 150%+ DPI recommended for crisp desktop text):**
      ```powershell
-     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --mode mtp --fps 60
-     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\server.py --sharpen 0.45
+     .\.venv\Scripts\python.exe .\pc-host\server.py --mode mtp --fps 60
+     .\.venv\Scripts\python.exe .\pc-host\server.py --sharpen 0.45
      ```
    - **Short thermal smoke log (`nvidia-smi` + ADB, 90 seconds):**
      ```powershell
-     e:\time-pass\t-8-VR\.venv\Scripts\python.exe e:\time-pass\t-8-VR\pc-host\thermal_profile.py --with-server --fps 60 --duration 90 --label comfort_60hz_smoke --out e:\time-pass\t-8-VR\comfort_60hz_smoke.csv
+     .\.venv\Scripts\python.exe .\pc-host\thermal_profile.py --with-server --fps 60 --duration 90 --label comfort_60hz_smoke --out .\comfort_60hz_smoke.csv
      ```
 
    Live PC Console Keys:
@@ -87,17 +107,21 @@ Phase 13 features degrade cleanly without crashing if optional external binaries
 - **`MediaPipe Hands` (Hand-Pinch Ray):** Uses Python `mediapipe` if installed in `.venv`; cleanly inactive (`available = False`) otherwise.
 - **`OpenVINS` (Optional External VIO):** Uses `T8VR_OPENVINS_PIPE` or `ov_msckf` if present; otherwise falls back seamlessly to the built-in `lk_imu` tracker (IMU-derotated Lucas-Kanade optical flow + `500 Hz` IMU SLERP + Kalman filter).
 
-## Development & Verification
+## Contribute
+
+Include the phone model, display rate, transport, codec and a minimal reproduction in bug reports. Remove personal paths, IP addresses and screen contents from shared logs. For changes to the host or viewer, run the relevant checks and say which hardware you used. The counts below describe earlier runs.
+
+### Development checks
 
 - **PC Host Unit & GPU/NVENC Tests (`137/137` — run on AC power / High-Performance GPU for RTX 4060 `ModernGL` tests):**
   ```powershell
-  e:\time-pass\t-8-VR\.venv\Scripts\pytest.exe -v e:\time-pass\t-8-VR\pc-host\tests
+  .\.venv\Scripts\pytest.exe -v .\pc-host\tests
   ```
 
 - **Run Android Unit Tests (`31/31`), Build & Install APK:**
   ```powershell
-  Push-Location e:\time-pass\t-8-VR\android-client
-  & "$env:USERPROFILE\.gradle\wrapper\dists\gradle-9.5.0-all\aca6g93cdtcf0oapcfka748qh\gradle-9.5.0\bin\gradle.bat" testDebugUnitTest assembleDebug --no-daemon
+  Push-Location .\android-client
+  gradle testDebugUnitTest assembleDebug --no-daemon
   Pop-Location
-  & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r e:\time-pass\t-8-VR\android-client\app\build\outputs\apk\debug\app-debug.apk
+  & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r .\android-client\app\build\outputs\apk\debug\app-debug.apk
   ```
