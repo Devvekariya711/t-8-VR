@@ -12,6 +12,8 @@ Stream a Windows desktop or stereo scene to a Galaxy A35 inside a JioDive headse
 
 On an RTX 4060 laptop and Galaxy A35, the 60 Hz run produced less surface warming. The 120 Hz setting gives smoother head turns. Both logs cover 1,200 seconds and start at different temperatures, so the comparison does not isolate refresh rate.
 
+![Surface temperature rose from 32.4 to 36.8 °C at 60 Hz and from 33.5 to 39.5 °C at 120 Hz. The runs began at different temperatures.](docs/visuals/phone-temperature.svg)
+
 | Display | Surface at start | At 20 minutes | Change |
 | --- | ---: | ---: | ---: |
 | [60 Hz log](comfort_60hz.csv) | 32.4 °C | 36.8 °C | +4.4 °C |
